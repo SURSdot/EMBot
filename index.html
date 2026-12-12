@@ -6,7 +6,7 @@
     <title>Стикеры</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Unbounded:wght@500;600&display=swap" rel="stylesheet">
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <link rel="stylesheet" href="style.css">
 </head>
@@ -14,18 +14,18 @@
     <div class="app">
         <input type="file" id="fileInput" accept=".json,.tgs,.lottie,application/json" multiple hidden>
 
-        <!-- Экран 1: Каталог шаблонов из канала -->
+        <!-- Экран 1: Каталог шаблонов -->
         <section id="catalogView" class="catalog-view">
-            <header class="top-bar">
+            <header class="top-bar top-bar-ruled">
                 <div class="title-stack">
                     <h1>Каталог</h1>
                     <span id="catalogCount" class="muted-count"></span>
                 </div>
-                <button type="button" id="catalogUploadBtn" class="ghost-btn">Свой файл</button>
+                <button type="button" id="catalogUploadBtn" class="ghost-btn">Загрузить файл</button>
             </header>
 
             <div class="search-wrap">
-                <input type="search" id="catalogSearch" class="search-input" placeholder="Поиск по названию">
+                <input type="search" id="catalogSearch" class="search-input" placeholder="Поиск шаблона по названию">
             </div>
 
             <div id="catalogGrid" class="catalog-grid"></div>
@@ -38,12 +38,12 @@
         <!-- Экран 2: Редактор -->
         <section id="editorView" class="editor-view" hidden>
             <header class="top-bar">
-                <button type="button" id="backToCatalogBtn" class="ghost-btn">Каталог</button>
+                <button type="button" id="backToCatalogBtn" class="ghost-btn">Назад</button>
                 <span id="editorFileTitle" class="editor-title"></span>
                 <button type="button" id="resetAllBtn" class="ghost-btn">Сбросить</button>
             </header>
 
-            <!-- Сцена чата -->
+            <!-- Сцена превью -->
             <div id="chatBackdrop" class="stage" data-chat="dark">
                 <div class="stage-bar">
                     <div id="packType" class="segmented">
@@ -68,7 +68,7 @@
 
             <!-- Верстак -->
             <main class="workbench">
-                <nav class="bench-tabs" role="tablist" aria-label="Параметры">
+                <nav class="bench-tabs" role="tablist" aria-label="Параметры редактирования">
                     <button type="button" role="tab" class="bench-tab active" data-tab="text" aria-selected="true">Текст</button>
                     <button type="button" role="tab" class="bench-tab" data-tab="colors" aria-selected="false">Цвета</button>
                     <button type="button" role="tab" class="bench-tab" data-tab="transform" aria-selected="false">Позиция</button>
@@ -78,7 +78,7 @@
                 <section id="panel-text" class="bench-panel" role="tabpanel">
                     <div class="field-row">
                         <label for="textInput" class="field-label">Новый текст</label>
-                        <input type="text" id="textInput" class="text-input" placeholder="пусто = оригинал">
+                        <input type="text" id="textInput" class="text-input" placeholder="оригинал шаблона">
                     </div>
 
                     <div class="field-row">
@@ -117,7 +117,7 @@
                             </div>
                         </div>
                         <div class="field-row">
-                            <label for="textStrokeHex" class="field-label">Обводка и ширина</label>
+                            <label for="textStrokeHex" class="field-label">Обводка и толщина</label>
                             <div class="inline-group">
                                 <input type="color" id="textStrokePicker" value="#000000" class="color-native">
                                 <input type="text" id="textStrokeHex" value="#000000" maxlength="7" class="hex-input">
@@ -167,7 +167,7 @@
                     </label>
 
                     <div id="gradControls" class="grad-controls off">
-                        <div class="sub-label">Пресеты</div>
+                        <div class="sub-label">Готовые градиенты</div>
                         <div id="gradPresets" class="grad-presets"></div>
 
                         <div class="sub-label">Точки градиента</div>
@@ -212,8 +212,8 @@
                 <!-- Позиция -->
                 <section id="panel-transform" class="bench-panel" role="tabpanel" hidden>
                     <div class="block-head transform-head">
-                        <span class="field-label">Геометрия</span>
-                        <button type="button" id="posReset" class="ghost-btn">По центру</button>
+                        <span class="field-label">Положение в кадре</span>
+                        <button type="button" id="posReset" class="ghost-btn">Сбросить</button>
                     </div>
                     <div class="field-block slider-stack">
                         <label class="slider">
@@ -258,7 +258,7 @@
 
             <div class="field-row">
                 <label for="tgEmojiInput" class="field-label">Эмодзи</label>
-                <div class="inline-group">
+                <div class="inline-group emoji-group">
                     <div id="emojiQuick" class="emoji-quick"></div>
                     <input type="text" id="tgEmojiInput" class="emoji-input" value="✨" maxlength="8">
                 </div>
@@ -273,7 +273,7 @@
                     </div>
                 </div>
                 <div class="sheet-action">
-                    <button type="button" id="sendToTgBtn" class="solid-btn full-btn">Отправить себе в чат</button>
+                    <button type="button" id="sendToTgBtn" class="solid-btn full-btn">Отправить в чат</button>
                 </div>
             </div>
 
@@ -281,7 +281,7 @@
                 <div class="field-block pack-fields">
                     <input type="text" id="packNameInput" class="box-input" placeholder="Короткое имя латиницей (my_pack)">
                     <input type="text" id="packTitleInput" class="box-input" placeholder="Название набора">
-                    <button type="button" id="addToPackBtn" class="solid-btn full-btn">Создать или добавить в пак</button>
+                    <button type="button" id="addToPackBtn" class="solid-btn full-btn">Сохранить в стикерпак</button>
                     <div id="packLinkResult" class="pack-result" hidden></div>
                 </div>
             </div>

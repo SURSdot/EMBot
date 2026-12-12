@@ -125,7 +125,7 @@ async function fetchTemplateData(item) {
     });
     if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Ошибка загрузки шаблона');
+        throw new Error(err.error || 'Не удалось загрузить шаблон');
     }
     const json = await res.json();
     S.dataCache.set(item.id, json);
@@ -158,7 +158,9 @@ async function renderCatalog(items) {
     grid.hidden = filtered.length === 0;
 
     if (!filtered.length) {
-        if (items.length > 0) $('#catalogEmptyText').textContent = 'Ничего не найдено по запросу';
+        $('#catalogEmptyText').textContent = items.length > 0
+            ? 'По запросу ничего не найдено'
+            : 'В каталоге пока нет шаблонов';
         return;
     }
 
@@ -235,7 +237,6 @@ function showCatalogView() {
     $('#editorView').hidden = true;
     $('#catalogView').hidden = false;
     tg?.BackButton?.hide();
-    // Возобновляем видимые превью каталога
     for (const anim of S.tileAnims.values()) {
         try { anim.play(); } catch { /* ignore */ }
     }
@@ -281,7 +282,7 @@ async function sendTgsToTelegram() {
     try {
         const { bytes, blob } = await buildTgsBlob();
         if (bytes.length > 65536) {
-            toast('Файл превышает 64 КБ — упростите текст или цвета', true);
+            toast('Файл больше 64 КБ — сократите текст или число цветов', true);
             haptic('error');
             return;
         }
@@ -300,7 +301,7 @@ async function sendTgsToTelegram() {
             body: form,
         });
         const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось отправить');
+        if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось отправить файл');
 
         haptic('success');
         closeExportSheet();
@@ -310,7 +311,7 @@ async function sendTgsToTelegram() {
         toast(err.message, true);
     } finally {
         $('#sendToTgBtn').disabled = false;
-        $('#sendToTgBtn').textContent = 'Отправить себе в чат';
+        $('#sendToTgBtn').textContent = 'Отправить в чат';
     }
 }
 
@@ -330,7 +331,7 @@ async function addStickerToTelegramPack() {
     try {
         const { bytes, blob } = await buildTgsBlob();
         if (bytes.length > 65536) {
-            toast('Размер .tgs превышает 64 КБ', true);
+            toast('Файл больше 64 КБ — сократите текст или число цветов', true);
             return;
         }
         const btn = $('#addToPackBtn');
@@ -350,11 +351,11 @@ async function addStickerToTelegramPack() {
             body: form,
         });
         const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || 'Ошибка обновления пака');
+        if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить набор');
 
         const box = $('#packLinkResult');
         box.replaceChildren();
-        const label = document.createTextNode('Готово: ');
+        const label = document.createTextNode('Ссылка на набор: ');
         const link = document.createElement('a');
         link.href = data.url;
         link.target = '_blank';
@@ -364,13 +365,13 @@ async function addStickerToTelegramPack() {
         box.hidden = false;
 
         haptic('success');
-        toast(data.created ? 'Пак создан' : 'Добавлено в пак');
+        toast(data.created ? 'Стикерпак создан' : 'Стикер добавлен в пак');
     } catch (err) {
         haptic('error');
         toast(err.message, true);
     } finally {
         $('#addToPackBtn').disabled = false;
-        $('#addToPackBtn').textContent = 'Создать или добавить в пак';
+        $('#addToPackBtn').textContent = 'Сохранить в стикерпак';
     }
 }
 
@@ -516,7 +517,7 @@ async function parseEmojiFile(file) {
         return JSON.parse(await zip.file(targetPath).async('string'));
     }
     try { return JSON.parse(new TextDecoder().decode(u8)); }
-    catch { throw new Error(`Не удалось прочитать файл ${file.name}`); }
+    catch { throw new Error(`Файл ${file.name} не распознан как Lottie, .tgs или .lottie`); }
 }
 
 /* ---------------- ПОИСК СЛОЁВ И ГЕОМЕТРИИ ---------------- */
@@ -1023,7 +1024,10 @@ function renderMeta(data, tgsSize) {
     addPill(`${w}×${h} px`, dimOk ? 'ok' : '');
     addPill(`${fr} fps`);
     addPill(`${dur.toFixed(1)} с`);
-    addPill(`.tgs ${kb} / 64 КБ`, sizeOk ? 'ok' : 'err');
+    addPill(
+        sizeOk || tgsSize == null ? `.tgs ${kb} / 64 КБ` : `! .tgs ${kb} / 64 КБ`,
+        tgsSize == null ? '' : (sizeOk ? 'ok' : 'err')
+    );
 }
 
 function populateTargetSelect(data) {
@@ -1052,8 +1056,8 @@ function populateTargetSelect(data) {
     sel.value = S.textTarget;
 
     $('#textHint').textContent = resolved
-        ? 'Целевая область найдена: новый текст встроится с сохранением исходной анимации.'
-        : 'В этом шаблоне не найдено текстовых слоёв или групп.';
+        ? 'Текст заменит выбранный слой с сохранением анимации.'
+        : 'В шаблоне не найдено текстовых слоёв или групп.';
 }
 
 function renderDetectedColors() {
@@ -1397,7 +1401,6 @@ function init() {
         scheduleApply(0);
     });
 
-    // Экспорт-лист
     QUICK_EMOJIS.forEach((em) => {
         const btn = document.createElement('button');
         btn.type = 'button';
