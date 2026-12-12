@@ -8,7 +8,7 @@ const JSZIP_URL = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min
 const OPENTYPE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/opentype.js/1.3.4/opentype.min.js';
 
 // Замените на URL вашего прокси на Render (либо передайте через ?proxy=https://...)
-const DEFAULT_PROXY_URL = 'https://your-telegram-proxy.onrender.com';
+const DEFAULT_PROXY_URL = window.location.origin;
 const PROXY_STORAGE_KEY = 'tg_emoji_proxy_url';
 
 const FONT_URLS = [
