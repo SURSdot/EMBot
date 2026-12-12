@@ -79,24 +79,15 @@ select:focus-visible {
 .brand-lockup {
     display: inline-flex;
     align-items: center;
-    gap: 11px;
     min-width: 0;
 }
 
-.brand-mark {
-    width: 36px;
-    height: 33px;
-    flex-shrink: 0;
+.brand-logo {
+    height: 36px;
+    width: auto;
+    max-width: 180px;
     display: block;
-}
-
-.brand-wordmark {
-    font-family: var(--font-display);
-    font-size: 25px;
-    font-weight: 600;
-    letter-spacing: -0.02em;
-    line-height: 1;
-    color: var(--ink-paper);
+    object-fit: contain;
 }
 
 .catalog-heading {
@@ -182,7 +173,7 @@ select:focus-visible {
     padding: 11px 14px;
 }
 
-/* Сетка каталога (2 колонки как на референсе) */
+/* Сетка каталога (2 колонки) */
 .catalog-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

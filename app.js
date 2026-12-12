@@ -31,6 +31,8 @@ const S = {
     dataCache: new Map(),
     tileAnims: new Map(),
     tileObserver: null,
+    syncPollTimer: null,
+    syncPollTries: 0,
     activeItem: null,
     packType: 'emoji',
     playing: true,
@@ -101,6 +103,7 @@ function initDataHeader() {
 
 /* ---------------- КАТАЛОГ ИЗ КАНАЛА ---------------- */
 async function loadCatalog() {
+    clearTimeout(S.syncPollTimer);
     if (!tg?.initData) {
         renderCatalog([]);
         $('#catalogEmptyText').textContent = 'Откройте приложение внутри Telegram для доступа к каталогу или загрузите свой файл';
@@ -110,11 +113,22 @@ async function loadCatalog() {
         const res = await fetch('/api/catalog', { headers: initDataHeader() });
         const payload = await res.json();
         if (!res.ok || !payload.ok) throw new Error(payload.error || 'Не удалось загрузить каталог');
-        S.catalog = payload.items || [];
-        renderCatalog(S.catalog);
+
+        const localItems = S.catalog.filter((it) => Boolean(it.localData));
+        const serverItems = payload.items || [];
+        S.catalog = [...localItems, ...serverItems];
+
+        renderCatalog(S.catalog, Boolean(payload.syncing));
+
+        if (payload.syncing && S.syncPollTries < 15) {
+            S.syncPollTries += 1;
+            S.syncPollTimer = setTimeout(loadCatalog, 2500);
+        } else {
+            S.syncPollTries = 0;
+        }
     } catch (err) {
         toast(err.message, true);
-        renderCatalog([]);
+        renderCatalog(S.catalog, false);
     }
 }
 
@@ -143,7 +157,7 @@ function destroyTileAnims() {
     S.tileAnims.clear();
 }
 
-async function renderCatalog(items) {
+async function renderCatalog(items, syncing = false) {
     destroyTileAnims();
     const grid = $('#catalogGrid');
     grid.replaceChildren();
@@ -153,7 +167,9 @@ async function renderCatalog(items) {
 
     if (!items.length) {
         if (tg?.initData) {
-            $('#catalogEmptyText').textContent = 'В каталоге пока нет шаблонов';
+            $('#catalogEmptyText').textContent = syncing
+                ? 'Загружаем стикеры из канала…'
+                : 'В каталоге пока нет шаблонов';
         }
         return;
     }
@@ -1104,7 +1120,7 @@ async function handleLocalFiles(fileList) {
         } catch (err) { toast(err.message, true); }
     }
     if (added) {
-        renderCatalog(S.catalog);
+        renderCatalog(S.catalog, false);
         openEditor(added);
     }
 }
