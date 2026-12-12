@@ -2,6 +2,7 @@
     --ink-void: #000000;
     --ink-paper: #ffffff;
     --tone-basalt: #141414;
+    --tone-tile-border: #1e1e1e;
     --tone-graphite: #242424;
     --tone-rule: #2e2e2e;
     --tone-rule-strong: #545454;
@@ -55,43 +56,66 @@ select:focus-visible {
 .app {
     max-width: 520px;
     margin: 0 auto;
-    padding: 14px 14px calc(86px + env(safe-area-inset-bottom));
+    padding: 16px 16px calc(24px + env(safe-area-inset-bottom));
 }
 
-/* Верхняя панель */
+.editor-view {
+    padding-bottom: 72px;
+}
+
+/* Шапка каталога с логотипом Stixy */
+.brand-header {
+    padding: 4px 0 14px;
+}
+
+.brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+}
+
+.brand-lockup {
+    display: inline-flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+}
+
+.brand-mark {
+    width: 36px;
+    height: 33px;
+    flex-shrink: 0;
+    display: block;
+}
+
+.brand-wordmark {
+    font-family: var(--font-display);
+    font-size: 25px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1;
+    color: var(--ink-paper);
+}
+
+.catalog-heading {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 19px;
+    font-weight: 500;
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+    color: var(--ink-paper);
+}
+
+/* Верхняя панель редактора */
 .top-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 2px 0 14px;
-}
-
-.top-bar-ruled {
-    border-bottom: 1px solid var(--tone-rule);
-    margin-bottom: 12px;
-}
-
-.title-stack {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    min-width: 0;
-}
-
-.top-bar h1 {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: 20px;
-    font-weight: 600;
-    letter-spacing: -0.03em;
-    line-height: 1.15;
-}
-
-.muted-count {
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--tone-nickel);
+    padding: 0 0 14px;
 }
 
 .editor-title {
@@ -130,20 +154,21 @@ select:focus-visible {
 }
 
 .ghost-btn {
-    border: 1px solid var(--tone-rule-strong);
+    border: 1px solid var(--tone-rule);
     border-radius: 4px;
     background: var(--ink-void);
-    color: var(--ink-paper);
+    color: var(--tone-silver);
     font-size: 12px;
     font-weight: 500;
     padding: 7px 11px;
     cursor: pointer;
     white-space: nowrap;
-    transition: border-color 0.14s ease, background-color 0.14s ease;
+    transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
 }
 
 .ghost-btn:hover {
     border-color: var(--ink-paper);
+    color: var(--ink-paper);
     background: var(--tone-basalt);
 }
 
@@ -157,45 +182,22 @@ select:focus-visible {
     padding: 11px 14px;
 }
 
-/* Поиск и контакт-лист каталога */
-.search-wrap {
-    margin-bottom: 12px;
-}
-
-.search-input {
-    width: 100%;
-    background: var(--tone-basalt);
-    border: 1px solid var(--tone-rule);
-    border-radius: 2px;
-    padding: 10px 12px;
-    font-size: 14px;
-    color: var(--ink-paper);
-}
-
-.search-input:focus {
-    border-color: var(--ink-paper);
-    outline: none;
-}
-
-.search-input::placeholder {
-    color: var(--tone-nickel);
-}
-
+/* Сетка каталога (2 колонки как на референсе) */
 .catalog-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
 }
 
 .catalog-tile {
-    border: 1px solid var(--tone-rule);
-    border-radius: 2px;
+    border: 1px solid var(--tone-tile-border);
+    border-radius: 12px;
     background: var(--tone-basalt);
-    padding: 12px 8px 9px;
+    aspect-ratio: 1 / 1.05;
+    padding: 18px;
     display: flex;
-    flex-direction: column;
     align-items: center;
-    gap: 8px;
+    justify-content: center;
     cursor: pointer;
     min-width: 0;
     transition: border-color 0.14s ease, background-color 0.14s ease;
@@ -204,32 +206,19 @@ select:focus-visible {
 .catalog-tile:hover,
 .catalog-tile:active {
     background: var(--tone-graphite);
-    border-color: var(--ink-paper);
+    border-color: var(--tone-rule-strong);
 }
 
 .tile-preview {
-    width: 72px;
-    height: 72px;
-}
-
-.tile-name {
     width: 100%;
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--tone-nickel);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    text-align: center;
-}
-
-.catalog-tile:hover .tile-name {
-    color: var(--ink-paper);
+    height: 100%;
+    max-width: 128px;
+    max-height: 128px;
 }
 
 .catalog-empty {
     border: 1px dashed var(--tone-rule-strong);
-    border-radius: 2px;
+    border-radius: 12px;
     padding: 40px 16px;
     text-align: center;
     background: var(--tone-basalt);
@@ -863,6 +852,8 @@ select:focus-visible {
 .dock-secondary {
     padding: 10px 12px;
     font-size: 13px;
+    color: var(--ink-paper);
+    border-color: var(--tone-rule-strong);
 }
 
 /* Лист экспорта */

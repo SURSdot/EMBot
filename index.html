@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>Стикеры</title>
+    <title>Stixy</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Unbounded:wght@500;600&display=swap" rel="stylesheet">
@@ -16,17 +16,15 @@
 
         <!-- Экран 1: Каталог шаблонов -->
         <section id="catalogView" class="catalog-view">
-            <header class="top-bar top-bar-ruled">
-                <div class="title-stack">
-                    <h1>Каталог</h1>
-                    <span id="catalogCount" class="muted-count"></span>
+            <header class="brand-header">
+                <div class="brand-row">
+                    <div class="brand-lockup" aria-label="Stixy">
+                        <img src="logo.svg" alt="Stixy" class="brand-logo">
+                    </div>
+                    <button type="button" id="catalogUploadBtn" class="ghost-btn">Свой файл</button>
                 </div>
-                <button type="button" id="catalogUploadBtn" class="ghost-btn">Загрузить файл</button>
+                <h1 class="catalog-heading">Выберите стикер</h1>
             </header>
-
-            <div class="search-wrap">
-                <input type="search" id="catalogSearch" class="search-input" placeholder="Поиск шаблона по названию">
-            </div>
 
             <div id="catalogGrid" class="catalog-grid"></div>
             <div id="catalogEmpty" class="catalog-empty" hidden>

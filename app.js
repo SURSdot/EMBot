@@ -103,7 +103,7 @@ function initDataHeader() {
 async function loadCatalog() {
     if (!tg?.initData) {
         renderCatalog([]);
-        $('#catalogEmptyText').textContent = 'Откройте приложение внутри Telegram для доступа к каталогу канала или загрузите свой файл';
+        $('#catalogEmptyText').textContent = 'Откройте приложение внутри Telegram для доступа к каталогу или загрузите свой файл';
         return;
     }
     try {
@@ -148,19 +148,13 @@ async function renderCatalog(items) {
     const grid = $('#catalogGrid');
     grid.replaceChildren();
 
-    const query = ($('#catalogSearch').value || '').trim().toLowerCase();
-    const filtered = query
-        ? items.filter((it) => (it.name || '').toLowerCase().includes(query))
-        : items;
+    $('#catalogEmpty').hidden = items.length > 0;
+    grid.hidden = items.length === 0;
 
-    $('#catalogCount').textContent = items.length ? String(items.length) : '';
-    $('#catalogEmpty').hidden = filtered.length > 0;
-    grid.hidden = filtered.length === 0;
-
-    if (!filtered.length) {
-        $('#catalogEmptyText').textContent = items.length > 0
-            ? 'По запросу ничего не найдено'
-            : 'В каталоге пока нет шаблонов';
+    if (!items.length) {
+        if (tg?.initData) {
+            $('#catalogEmptyText').textContent = 'В каталоге пока нет шаблонов';
+        }
         return;
     }
 
@@ -170,7 +164,7 @@ async function renderCatalog(items) {
         for (const entry of entries) {
             const tile = entry.target;
             const id = tile.dataset.id;
-            const item = filtered.find((x) => x.id === id);
+            const item = items.find((x) => x.id === id);
             if (!item) continue;
 
             if (entry.isIntersecting) {
@@ -199,22 +193,20 @@ async function renderCatalog(items) {
                 S.tileAnims.get(id)?.pause();
             }
         }
-    }, { rootMargin: '120px' });
+    }, { rootMargin: '160px' });
 
-    for (const item of filtered) {
+    for (const item of items) {
+        const cleanName = (item.name || 'Стикер').replace(/\.(json|tgs|lottie)$/i, '');
         const tile = document.createElement('button');
         tile.type = 'button';
         tile.className = 'catalog-tile';
         tile.dataset.id = item.id;
+        tile.setAttribute('aria-label', cleanName);
 
         const art = document.createElement('div');
         art.className = 'tile-preview';
 
-        const name = document.createElement('span');
-        name.className = 'tile-name';
-        name.textContent = item.name.replace(/\.(json|tgs|lottie)$/i, '');
-
-        tile.append(art, name);
+        tile.append(art);
         tile.addEventListener('click', () => openCatalogItem(item));
         grid.append(tile);
         S.tileObserver.observe(tile);
@@ -1295,7 +1287,6 @@ function init() {
         if (e.target.files?.length) handleLocalFiles(e.target.files);
         e.target.value = '';
     });
-    $('#catalogSearch').addEventListener('input', () => renderCatalog(S.catalog));
     $('#backToCatalogBtn').addEventListener('click', showCatalogView);
     $('#resetAllBtn').addEventListener('click', () => resetEditsToDefault(true));
 
