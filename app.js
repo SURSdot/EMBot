@@ -7,22 +7,18 @@ const PAKO_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js'
 const JSZIP_URL = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
 const OPENTYPE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/opentype.js/1.3.4/opentype.min.js';
 
-// Замените на URL вашего прокси на Render (либо передайте через ?proxy=https://...)
-const DEFAULT_PROXY_URL = window.location.origin;
-const PROXY_STORAGE_KEY = 'tg_emoji_proxy_url';
-
 const FONT_URLS = [
     { name: 'Roboto Bold', url: 'https://cdn.jsdelivr.net/npm/roboto-fontface-woff@0.8.0/fonts/roboto/Roboto-Bold.woff' },
     { name: 'Jost', url: 'https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/jost/Jost%5Bwght%5D.ttf' },
 ];
 
 const PALETTE = [
-    '#141923', '#FFFFFF', '#1A66FF', '#FF2D55', '#FF9F0A', '#FFD60A',
+    '#000000', '#FFFFFF', '#5538F8', '#FF2D55', '#FF9F0A', '#FFD60A',
     '#32D74B', '#64D2FF', '#0A84FF', '#BF5AF2', '#8E8E93', '#A2845E'
 ];
 const GRADIENT_PRESETS = [
-    ['#FF2D55', '#1A66FF'], ['#FF9F0A', '#FF2D55'], ['#64D2FF', '#1A66FF'], ['#32D74B', '#64D2FF'],
-    ['#FFD60A', '#FF9F0A', '#FF2D55'], ['#BF5AF2', '#FF2D55', '#FFD60A'], ['#FFFFFF', '#8E8E93'],
+    ['#FFFFFF', '#636870'], ['#FF2D55', '#5538F8'], ['#FF9F0A', '#FF2D55'], ['#64D2FF', '#0A84FF'],
+    ['#FFD60A', '#FF9F0A', '#FF2D55'], ['#BF5AF2', '#FF2D55', '#FFD60A'], ['#32D74B', '#64D2FF'],
     ['#0A84FF', '#32D74B', '#FFD60A', '#FF2D55'],
 ];
 const ANGLES = [[0, '↑'], [45, '↗'], [90, '→'], [135, '↘'], [180, '↓'], [225, '↙'], [270, '←'], [315, '↖']];
@@ -31,18 +27,21 @@ const QUICK_EMOJIS = ['✨', '🔥', '❤️', '😎', '🚀', '🎨'];
 const tg = window.Telegram?.WebApp || null;
 
 const S = {
-    files: [],
-    activeId: null,
+    catalog: [],
+    dataCache: new Map(),
+    tileAnims: new Map(),
+    tileObserver: null,
+    activeItem: null,
     packType: 'emoji',
     playing: true,
     activeTab: 'text',
     colorMap: {},
     overrideAll: false,
-    fill: '#1A66FF',
-    outline: '#FFFFFF',
+    fill: '#FFFFFF',
+    outline: '#000000',
     gradient: {
         on: false, type: 'linear', angle: 180,
-        stops: [{ pos: 0, color: '#FF2D55' }, { pos: 100, color: '#1A66FF' }]
+        stops: [{ pos: 0, color: '#FFFFFF' }, { pos: 100, color: '#636870' }]
     },
     gradStop: 0,
     text: '',
@@ -50,7 +49,7 @@ const S = {
     textScale: 1,
     textColorOn: false,
     textFill: '#FFFFFF',
-    textStroke: '#1A66FF',
+    textStroke: '#000000',
     textStrokeWidth: 0,
     font: null,
     fontName: '',
@@ -58,19 +57,8 @@ const S = {
     currentAnim: null,
     editedData: null,
     lastTgsSize: null,
-    proxyUrl: resolveInitialProxyUrl(),
     sendMode: 'sticker',
 };
-
-function resolveInitialProxyUrl() {
-    const qp = new URLSearchParams(window.location.search).get('proxy');
-    if (qp) {
-        const clean = qp.trim().replace(/\/+$/, '');
-        localStorage.setItem(PROXY_STORAGE_KEY, clean);
-        return clean;
-    }
-    return (localStorage.getItem(PROXY_STORAGE_KEY) || DEFAULT_PROXY_URL).replace(/\/+$/, '');
-}
 
 const scriptCache = new Map();
 function loadScript(src) {
@@ -79,7 +67,7 @@ function loadScript(src) {
             const s = document.createElement('script');
             s.src = src; s.async = true; s.crossOrigin = 'anonymous';
             s.onload = resolve;
-            s.onerror = () => { scriptCache.delete(src); reject(new Error('Не удалось загрузить ' + src)); };
+            s.onerror = () => { scriptCache.delete(src); reject(new Error('Не удалось загрузить модуль ' + src)); };
             document.head.append(s);
         }));
     }
@@ -107,92 +95,176 @@ function haptic(kind = 'light') {
     } catch { /* ignore */ }
 }
 
-/* ---------------- TELEGRAM MINI APP ---------------- */
-function isInsideTelegram() {
-    return Boolean(tg && tg.initData);
+function initDataHeader() {
+    return tg?.initData ? { 'X-Telegram-Init-Data': tg.initData } : {};
 }
 
-function syncTelegramTheme() {
-    if (!tg) return;
-    const isDark = tg.colorScheme === 'dark';
-    document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
-    if (S.files.length === 0 || !$('#chatBackdrop').dataset.manual) {
-        $('#chatBackdrop').dataset.chat = isDark ? 'night' : 'day';
-        $('#chatThemeBtn').textContent = isDark ? 'Светлый чат' : 'Ночной чат';
+/* ---------------- КАТАЛОГ ИЗ КАНАЛА ---------------- */
+async function loadCatalog() {
+    if (!tg?.initData) {
+        renderCatalog([]);
+        $('#catalogEmptyText').textContent = 'Откройте приложение внутри Telegram для доступа к каталогу канала или загрузите свой файл';
+        return;
     }
-}
-
-function syncTelegramButtons() {
-    if (!isInsideTelegram()) return;
-    if (S.editedData) {
-        const sizeOk = S.lastTgsSize == null || S.lastTgsSize <= 65536;
-        tg.MainButton.setText(sizeOk ? 'Отправить стикер в Telegram' : 'Превышен лимит 64 КБ');
-        if (sizeOk) tg.MainButton.enable();
-        else tg.MainButton.disable();
-        tg.MainButton.show();
-    } else {
-        tg.MainButton.hide();
-    }
-    if (S.activeTab !== 'text' && S.files.length > 0) tg.BackButton.show();
-    else tg.BackButton.hide();
-}
-
-function initTelegramWebApp() {
-    if (!tg) return;
-    tg.ready();
-    tg.expand();
-    tg.disableVerticalSwipes?.();
-    syncTelegramTheme();
-
-    const u = tg.initDataUnsafe?.user;
-    if (u) {
-        const badge = $('#tgUserBadge');
-        badge.textContent = u.username ? `@${u.username}` : u.first_name;
-        badge.hidden = false;
-    }
-
-    tg.onEvent?.('themeChanged', syncTelegramTheme);
-    tg.MainButton?.onClick(() => sendTgsToTelegram());
-    tg.BackButton?.onClick(() => switchTab('text'));
-}
-
-/* ---------------- СВЯЗЬ С КАСТОМНЫМ ПРОКСИ НА RENDER ---------------- */
-function setProxyPillState(state, text) {
-    const pill = $('#proxyStatusPill');
-    pill.classList.remove('online', 'offline');
-    if (state) pill.classList.add(state);
-    $('#proxyStatusText').textContent = text;
-}
-
-async function pingProxy(silent = false) {
-    if (!S.proxyUrl || S.proxyUrl.includes('your-telegram-proxy')) {
-        setProxyPillState('offline', 'Укажите прокси');
-        $('#proxyHealthText').textContent = 'нужен URL Render';
-        return false;
-    }
-    setProxyPillState('', 'Проверка…');
-    $('#proxyHealthText').textContent = 'пробуждение Render…';
     try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 15000);
-        const res = await fetch(`${S.proxyUrl}/health`, { signal: ctrl.signal });
-        clearTimeout(timer);
-        const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || 'Ошибка ответа');
-        setProxyPillState('online', data.botUsername ? `@${data.botUsername}` : 'Прокси готов');
-        $('#proxyHealthText').textContent = data.botUsername ? `бот @${data.botUsername} на связи` : 'работает';
-        if (!silent) toast('Прокси на Render отвечает');
-        return true;
+        const res = await fetch('/api/catalog', { headers: initDataHeader() });
+        const payload = await res.json();
+        if (!res.ok || !payload.ok) throw new Error(payload.error || 'Не удалось загрузить каталог');
+        S.catalog = payload.items || [];
+        renderCatalog(S.catalog);
     } catch (err) {
-        setProxyPillState('offline', 'Нет связи');
-        $('#proxyHealthText').textContent = err.name === 'AbortError' ? 'таймаут ответа' : 'недоступен';
-        if (!silent) toast('Прокси не отвечает: ' + err.message, true);
-        return false;
+        toast(err.message, true);
+        renderCatalog([]);
     }
 }
 
+async function fetchTemplateData(item) {
+    if (S.dataCache.has(item.id)) return S.dataCache.get(item.id);
+    const res = await fetch(`/api/catalog/${encodeURIComponent(item.id)}`, {
+        headers: initDataHeader(),
+    });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Ошибка загрузки шаблона');
+    }
+    const json = await res.json();
+    S.dataCache.set(item.id, json);
+    return json;
+}
+
+function destroyTileAnims() {
+    if (S.tileObserver) {
+        S.tileObserver.disconnect();
+        S.tileObserver = null;
+    }
+    for (const anim of S.tileAnims.values()) {
+        try { anim.destroy(); } catch { /* ignore */ }
+    }
+    S.tileAnims.clear();
+}
+
+async function renderCatalog(items) {
+    destroyTileAnims();
+    const grid = $('#catalogGrid');
+    grid.replaceChildren();
+
+    const query = ($('#catalogSearch').value || '').trim().toLowerCase();
+    const filtered = query
+        ? items.filter((it) => (it.name || '').toLowerCase().includes(query))
+        : items;
+
+    $('#catalogCount').textContent = items.length ? String(items.length) : '';
+    $('#catalogEmpty').hidden = filtered.length > 0;
+    grid.hidden = filtered.length === 0;
+
+    if (!filtered.length) {
+        if (items.length > 0) $('#catalogEmptyText').textContent = 'Ничего не найдено по запросу';
+        return;
+    }
+
+    await loadScript(LOTTIE_URL);
+
+    S.tileObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+            const tile = entry.target;
+            const id = tile.dataset.id;
+            const item = filtered.find((x) => x.id === id);
+            if (!item) continue;
+
+            if (entry.isIntersecting) {
+                if (!S.tileAnims.has(id) && !tile.dataset.loading) {
+                    tile.dataset.loading = '1';
+                    const art = tile.querySelector('.tile-preview');
+                    const loadFn = item.localData
+                        ? Promise.resolve(item.localData)
+                        : fetchTemplateData(item);
+
+                    loadFn.then((lottieJson) => {
+                        if (!tile.isConnected) return;
+                        const anim = window.lottie.loadAnimation({
+                            container: art,
+                            renderer: 'svg',
+                            loop: true,
+                            autoplay: true,
+                            animationData: JSON.parse(JSON.stringify(lottieJson)),
+                        });
+                        S.tileAnims.set(id, anim);
+                    }).catch(() => { /* skip broken tile */ });
+                } else {
+                    S.tileAnims.get(id)?.play();
+                }
+            } else {
+                S.tileAnims.get(id)?.pause();
+            }
+        }
+    }, { rootMargin: '120px' });
+
+    for (const item of filtered) {
+        const tile = document.createElement('button');
+        tile.type = 'button';
+        tile.className = 'catalog-tile';
+        tile.dataset.id = item.id;
+
+        const art = document.createElement('div');
+        art.className = 'tile-preview';
+
+        const name = document.createElement('span');
+        name.className = 'tile-name';
+        name.textContent = item.name.replace(/\.(json|tgs|lottie)$/i, '');
+
+        tile.append(art, name);
+        tile.addEventListener('click', () => openCatalogItem(item));
+        grid.append(tile);
+        S.tileObserver.observe(tile);
+    }
+}
+
+async function openCatalogItem(item) {
+    try {
+        haptic('light');
+        const data = item.localData || await fetchTemplateData(item);
+        openEditor({ id: item.id, name: item.name, data });
+    } catch (err) {
+        toast(err.message, true);
+    }
+}
+
+function showCatalogView() {
+    S.currentAnim?.destroy();
+    S.currentAnim = null;
+    $('#editorView').hidden = true;
+    $('#catalogView').hidden = false;
+    tg?.BackButton?.hide();
+    // Возобновляем видимые превью каталога
+    for (const anim of S.tileAnims.values()) {
+        try { anim.play(); } catch { /* ignore */ }
+    }
+}
+
+function openEditor(item) {
+    for (const anim of S.tileAnims.values()) {
+        try { anim.pause(); } catch { /* ignore */ }
+    }
+    S.activeItem = item;
+    S.colorMap = {};
+    S.textTarget = 'auto';
+    resetEditsToDefault(false);
+
+    $('#catalogView').hidden = true;
+    $('#editorView').hidden = false;
+    $('#editorFileTitle').textContent = item.name.replace(/\.(json|tgs|lottie)$/i, '');
+    $('#chatTime').textContent = new Date().toTimeString().slice(0, 5);
+    tg?.BackButton?.show();
+
+    ensureFont();
+    populateTargetSelect(item.data);
+    renderDetectedColors();
+    applyAndRender();
+}
+
+/* ---------------- ОТПРАВКА .TGS И СОЗДАНИЕ ПАКА ---------------- */
 async function buildTgsBlob() {
-    if (!S.editedData) throw new Error('Сначала загрузите шаблон');
+    if (!S.editedData) throw new Error('Шаблон не выбран');
     const bytes = await gzipText(JSON.stringify(S.editedData));
     return {
         bytes,
@@ -202,75 +274,68 @@ async function buildTgsBlob() {
 
 async function sendTgsToTelegram() {
     if (!S.editedData) return;
-    if (!isInsideTelegram()) {
-        toast('Откройте приложение из бота в Telegram, чтобы отправить в чат', true);
-        switchTab('telegram');
+    if (!tg?.initData) {
+        toast('Откройте приложение через бота в Telegram', true);
         return;
     }
     try {
         const { bytes, blob } = await buildTgsBlob();
         if (bytes.length > 65536) {
-            toast('Файл больше 64 КБ — уменьшите детализацию или текст', true);
+            toast('Файл превышает 64 КБ — упростите текст или цвета', true);
             haptic('error');
             return;
         }
         const btn = $('#sendToTgBtn');
-        const dockBtn = $('#dockTgBtn');
         btn.disabled = true;
-        dockBtn.disabled = true;
         btn.textContent = 'Отправка…';
-        tg.MainButton?.showProgress?.(false);
 
         const form = new FormData();
         form.append('file', blob, 'sticker.tgs');
         form.append('mode', S.sendMode);
-        form.append('packType', S.packType);
         form.append('emoji', ($('#tgEmojiInput').value || '✨').trim());
-        if (tg.initDataUnsafe?.query_id) form.append('queryId', tg.initDataUnsafe.query_id);
 
-        const res = await fetch(`${S.proxyUrl}/api/send-tgs`, {
+        const res = await fetch('/api/send-tgs', {
             method: 'POST',
-            headers: { 'X-Telegram-Init-Data': tg.initData },
+            headers: initDataHeader(),
             body: form,
         });
         const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || 'Ошибка отправки');
+        if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось отправить');
 
         haptic('success');
-        toast(S.sendMode === 'document' ? 'Файл .TGS отправлен в ваш чат' : 'Стикер отправлен в ваш чат');
+        closeExportSheet();
+        toast(S.sendMode === 'document' ? 'Файл .tgs отправлен в чат' : 'Стикер отправлен в чат');
     } catch (err) {
         haptic('error');
         toast(err.message, true);
     } finally {
         $('#sendToTgBtn').disabled = false;
-        $('#dockTgBtn').disabled = false;
-        $('#sendToTgBtn').textContent = 'Отправить в чат Telegram';
-        tg.MainButton?.hideProgress?.();
+        $('#sendToTgBtn').textContent = 'Отправить себе в чат';
     }
 }
 
 async function addStickerToTelegramPack() {
     if (!S.editedData) return;
-    if (!isInsideTelegram()) {
-        toast('Создание паков работает при запуске внутри Telegram', true);
+    if (!tg?.initData) {
+        toast('Откройте приложение через бота в Telegram', true);
         return;
     }
     const shortName = $('#packNameInput').value.trim();
-    const title = $('#packTitleInput').value.trim() || 'Мои эмодзи';
+    const title = $('#packTitleInput').value.trim() || 'Мои стикеры';
     if (!/^[a-zA-Z][a-zA-Z0-9_]{2,40}$/.test(shortName)) {
-        toast('Укажите короткое имя латиницей (от 3 символов, буквы/цифры/_)', true);
+        toast('Имя набора: от 3 символов латиницы, цифр или _', true);
         return;
     }
 
     try {
         const { bytes, blob } = await buildTgsBlob();
         if (bytes.length > 65536) {
-            toast('Размер .TGS превышает 64 КБ', true);
+            toast('Размер .tgs превышает 64 КБ', true);
             return;
         }
         const btn = $('#addToPackBtn');
         btn.disabled = true;
-        btn.textContent = 'Публикация в Telegram…';
+        btn.textContent = 'Сохранение…';
 
         const form = new FormData();
         form.append('file', blob, 'sticker.tgs');
@@ -279,25 +344,33 @@ async function addStickerToTelegramPack() {
         form.append('packType', S.packType);
         form.append('emoji', ($('#tgEmojiInput').value || '✨').trim());
 
-        const res = await fetch(`${S.proxyUrl}/api/sticker-set`, {
+        const res = await fetch('/api/sticker-set', {
             method: 'POST',
-            headers: { 'X-Telegram-Init-Data': tg.initData },
+            headers: initDataHeader(),
             body: form,
         });
         const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось обновить набор');
+        if (!res.ok || !data.ok) throw new Error(data.error || 'Ошибка обновления пака');
 
         const box = $('#packLinkResult');
+        box.replaceChildren();
+        const label = document.createTextNode('Готово: ');
+        const link = document.createElement('a');
+        link.href = data.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = data.url;
+        box.append(label, link);
         box.hidden = false;
-        box.innerHTML = `Набор готов: <a href="${data.url}" target="_blank" rel="noopener">${data.url}</a>`;
+
         haptic('success');
-        toast(data.created ? 'Новый набор создан' : 'Стикер добавлен в набор');
+        toast(data.created ? 'Пак создан' : 'Добавлено в пак');
     } catch (err) {
         haptic('error');
         toast(err.message, true);
     } finally {
         $('#addToPackBtn').disabled = false;
-        $('#addToPackBtn').textContent = 'Добавить в набор в Telegram';
+        $('#addToPackBtn').textContent = 'Создать или добавить в пак';
     }
 }
 
@@ -317,7 +390,7 @@ async function ensureFont() {
                     S.fontName = entry.name;
                     $('#fontStatus').textContent = entry.name;
                     return S.font;
-                } catch { /* пробуем следующий */ }
+                } catch { /* fallback */ }
             }
             $('#fontStatus').textContent = 'загрузите .ttf';
             return null;
@@ -439,14 +512,14 @@ async function parseEmojiFile(file) {
         if (!targetPath) {
             targetPath = Object.keys(zip.files).find((n) => n.endsWith('.json') && !n.endsWith('manifest.json'));
         }
-        if (!targetPath) throw new Error('В архиве .lottie не найден JSON анимации');
+        if (!targetPath) throw new Error('В архиве .lottie не найден JSON');
         return JSON.parse(await zip.file(targetPath).async('string'));
     }
     try { return JSON.parse(new TextDecoder().decode(u8)); }
-    catch { throw new Error(`Не удалось распознать файл ${file.name}`); }
+    catch { throw new Error(`Не удалось прочитать файл ${file.name}`); }
 }
 
-/* ---------------- ПОИСК СЛОЁВ И ВЛОЖЕННЫХ ГРУПП (TextGroup / emc) ---------------- */
+/* ---------------- ПОИСК СЛОЁВ И ГЕОМЕТРИИ ---------------- */
 function getReferencedAssetIds(data) {
     const used = new Set();
     const queue = [...(data.layers || [])];
@@ -477,7 +550,7 @@ function collectScopes(data) {
             if (Array.isArray(a.layers) && a.layers.length) {
                 const id = a.id || `asset_${idx}`;
                 scopes.push({
-                    label: a.nm && a.nm !== 'Composition' ? a.nm : `Прекомпозиция #${idx + 1}`,
+                    label: a.nm && a.nm !== 'Composition' ? a.nm : `Прекомпозиция ${idx + 1}`,
                     layers: a.layers,
                     w: a.w || data.w || 512,
                     h: a.h || data.h || 512,
@@ -508,7 +581,7 @@ function listCandidateTargets(data) {
                     scopeId: scope.id,
                     layerIndex: idx,
                     path: [],
-                    name: nm || `Слой #${layer.ind ?? idx + 1}`,
+                    name: nm || `Слой ${layer.ind ?? idx + 1}`,
                     scopeLabel: scope.label,
                     ty: layer.ty,
                     txt,
@@ -592,7 +665,6 @@ function getGroupByPath(layer, path) {
     return node;
 }
 
-/* ---------------- ГЕОМЕТРИЯ И ЦВЕТА ---------------- */
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 function rgbaToHex(arr) {
     if (!Array.isArray(arr) || arr.length < 3) return null;
@@ -738,7 +810,6 @@ function makeLottieGradient(grad, bounds) {
     };
 }
 
-/* ---------------- СБОРКА ОТРЕДАКТИРОВАННОГО LOTTIE ---------------- */
 function buildEditedLottie(rawData) {
     const data = JSON.parse(JSON.stringify(rawData));
     const w = data.w || 512, h = data.h || 512;
@@ -899,9 +970,7 @@ function buildEditedLottie(rawData) {
     return data;
 }
 
-/* ---------------- РЕНДЕР И УПРАВЛЕНИЕ ---------------- */
-function activeItem() { return S.files.find((f) => f.id === S.activeId) || null; }
-
+/* ---------------- РЕНДЕР РЕДАКТОРА ---------------- */
 let updateTimer = null;
 function scheduleApply(delay = 80) {
     clearTimeout(updateTimer);
@@ -909,12 +978,11 @@ function scheduleApply(delay = 80) {
 }
 
 async function applyAndRender() {
-    const item = activeItem();
-    if (!item) return;
+    if (!S.activeItem) return;
     if (S.text.trim() && !S.font) await ensureFont();
     await loadScript(LOTTIE_URL);
 
-    S.editedData = buildEditedLottie(item.data);
+    S.editedData = buildEditedLottie(S.activeItem.data);
     const box = $('#previewBox');
     box.classList.toggle('small', S.packType === 'emoji');
     S.currentAnim?.destroy();
@@ -934,21 +1002,28 @@ async function applyAndRender() {
         S.lastTgsSize = null;
         renderMeta(S.editedData, null);
     }
-    syncTelegramButtons();
 }
 
 function renderMeta(data, tgsSize) {
+    const bar = $('#metaInfo');
+    bar.replaceChildren();
     const w = data.w || 512, h = data.h || 512, fr = data.fr || 60;
     const dur = ((data.op || 0) - (data.ip || 0)) / fr;
     const kb = tgsSize != null ? (tgsSize / 1024).toFixed(1) : '—';
     const sizeOk = tgsSize != null && tgsSize <= 65536;
     const dimOk = w === 512 && h === 512;
-    $('#metaInfo').innerHTML = `
-        <span class="meta-item ${dimOk ? 'ok' : ''}">${w}×${h} px</span>
-        <span class="meta-item">${fr} fps</span>
-        <span class="meta-item">${dur.toFixed(1)} с</span>
-        <span class="meta-item ${sizeOk ? 'ok' : 'err'}">.tgs ${kb} / 64 КБ</span>
-    `;
+
+    const addPill = (text, cls = '') => {
+        const span = document.createElement('span');
+        span.className = 'meta-item' + (cls ? ' ' + cls : '');
+        span.textContent = text;
+        bar.append(span);
+    };
+
+    addPill(`${w}×${h} px`, dimOk ? 'ok' : '');
+    addPill(`${fr} fps`);
+    addPill(`${dur.toFixed(1)} с`);
+    addPill(`.tgs ${kb} / 64 КБ`, sizeOk ? 'ok' : 'err');
 }
 
 function populateTargetSelect(data) {
@@ -977,94 +1052,68 @@ function populateTargetSelect(data) {
     sel.value = S.textTarget;
 
     $('#textHint').textContent = resolved
-        ? 'Целевая область найдена: новый текст встроится на место «emc» с сохранением анимации.'
-        : 'Подходящих слоёв или групп текста в этом файле не найдено.';
-}
-
-async function renderFileGrid() {
-    const grid = $('#fileGrid');
-    grid.replaceChildren();
-    $('#fileListCard').hidden = S.files.length === 0;
-    await loadScript(LOTTIE_URL);
-    for (const item of S.files) {
-        const art = document.createElement('div');
-        art.className = 'choice-art';
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'choice' + (item.id === S.activeId ? ' active' : '');
-        const name = document.createElement('span');
-        name.className = 'choice-name';
-        name.textContent = item.name;
-        btn.append(art, name);
-        btn.onclick = () => selectFile(item.id);
-        grid.append(btn);
-        window.lottie.loadAnimation({
-            container: art, renderer: 'svg', loop: false, autoplay: false,
-            animationData: JSON.parse(JSON.stringify(item.data)),
-        }).goToAndStop(Math.floor((item.data.op || 60) / 2), true);
-    }
+        ? 'Целевая область найдена: новый текст встроится с сохранением исходной анимации.'
+        : 'В этом шаблоне не найдено текстовых слоёв или групп.';
 }
 
 function renderDetectedColors() {
-    const item = activeItem();
     const wrap = $('#detectedColors');
     wrap.replaceChildren();
-    if (!item) return;
-    const colors = extractColors(item.data);
+    if (!S.activeItem) return;
+    const colors = extractColors(S.activeItem.data);
     if (!colors.length) {
-        wrap.innerHTML = '<span class="hint-text">Стандартные цвета не найдены</span>';
+        const msg = document.createElement('span');
+        msg.className = 'hint-text';
+        msg.textContent = 'Заливки и обводки не обнаружены';
+        wrap.append(msg);
         return;
     }
     for (const orig of colors) {
         const cur = S.colorMap[orig] || orig;
         const chip = document.createElement('label');
         chip.className = 'color-chip';
-        chip.innerHTML = `<span class="color-chip-dot" style="background:${cur}"></span><span class="color-chip-hex">${cur}</span><input type="color" value="${cur}">`;
-        chip.querySelector('input').addEventListener('input', (e) => {
+
+        const dot = document.createElement('span');
+        dot.className = 'color-chip-dot';
+        dot.style.backgroundColor = cur;
+
+        const hexSpan = document.createElement('span');
+        hexSpan.textContent = cur;
+
+        const picker = document.createElement('input');
+        picker.type = 'color';
+        picker.value = cur;
+        picker.addEventListener('input', (e) => {
             const val = e.target.value.toUpperCase();
             S.colorMap[orig] = val;
-            chip.querySelector('.color-chip-dot').style.background = val;
-            chip.querySelector('.color-chip-hex').textContent = val;
+            dot.style.backgroundColor = val;
+            hexSpan.textContent = val;
             scheduleApply(40);
         });
+
+        chip.append(dot, hexSpan, picker);
         wrap.append(chip);
     }
 }
 
-function selectFile(id) {
-    S.activeId = id;
-    S.colorMap = {};
-    S.textTarget = 'auto';
-    const item = activeItem();
-    if (!item) return;
-    $('#emptyStage').hidden = true;
-    $('#liveStage').hidden = false;
-    $('#editorArea').hidden = false;
-    $('#actionDock').hidden = isInsideTelegram();
-    $('#chatTime').textContent = new Date().toTimeString().slice(0, 5);
-    ensureFont();
-    populateTargetSelect(item.data);
-    renderFileGrid();
-    renderDetectedColors();
-    applyAndRender();
-}
-
-async function handleFiles(fileList) {
+async function handleLocalFiles(fileList) {
+    let added = null;
     for (const file of fileList) {
         try {
             const data = await parseEmojiFile(file);
-            const id = Math.random().toString(36).slice(2);
-            S.files.push({ id, name: file.name, data });
-            S.activeId = id;
+            const id = 'local_' + Math.random().toString(36).slice(2, 10);
+            const entry = { id, name: file.name, localData: data };
+            S.catalog.unshift(entry);
+            added = { id, name: file.name, data };
         } catch (err) { toast(err.message, true); }
     }
-    if (S.activeId) {
-        haptic('light');
-        selectFile(S.activeId);
+    if (added) {
+        renderCatalog(S.catalog);
+        openEditor(added);
     }
 }
 
-/* ---------------- ВКЛАДКИ ВЕРСТАКА ---------------- */
+/* ---------------- ВКЛАДКИ И ЛИСТ ЭКСПОРТА ---------------- */
 function switchTab(tab) {
     S.activeTab = tab;
     document.querySelectorAll('.bench-tab').forEach((b) => {
@@ -1075,7 +1124,19 @@ function switchTab(tab) {
     document.querySelectorAll('.bench-panel').forEach((p) => {
         p.hidden = p.id !== `panel-${tab}`;
     });
-    syncTelegramButtons();
+}
+
+function openExportSheet(mode) {
+    const isPack = mode === 'pack';
+    $('#sheetTitle').textContent = isPack ? 'Стикерпак в Telegram' : 'Отправить .tgs';
+    $('#sendModeBlock').hidden = isPack;
+    $('#packFieldsBlock').hidden = !isPack;
+    $('#packLinkResult').hidden = true;
+    $('#exportSheetBackdrop').hidden = false;
+}
+
+function closeExportSheet() {
+    $('#exportSheetBackdrop').hidden = true;
 }
 
 /* ---------------- ГРАДИЕНТ ---------------- */
@@ -1165,7 +1226,7 @@ function setupGradient() {
 
     $('#gradAdd').addEventListener('click', () => {
         if (S.gradient.stops.length >= 6) return;
-        S.gradient.stops.push({ pos: 50, color: '#64D2FF' });
+        S.gradient.stops.push({ pos: 50, color: '#8E8E93' });
         S.gradStop = S.gradient.stops.length - 1;
         renderGradientUI(); scheduleApply();
     });
@@ -1195,98 +1256,50 @@ function downloadBlob(blob, filename) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function createSampleEmcLottie() {
-    return {
-        v: '5.7.4', fr: 60, ip: 0, op: 120, w: 512, h: 512, nm: 'Sample EMC', ddd: 0, assets: [],
-        fonts: { list: [{ fName: 'Arial-BoldMT', fFamily: 'Arial', fStyle: 'Bold', ascent: 75 }] },
-        layers: [
-            {
-                ddd: 0, ind: 1, ty: 5, nm: 'emc', sr: 1, ip: 0, op: 120, st: 0, bm: 0,
-                ks: {
-                    o: { a: 0, k: 100 }, r: { a: 0, k: 0 }, p: { a: 0, k: [256, 300, 0] }, a: { a: 0, k: [0, 0, 0] },
-                    s: { a: 1, k: [{ t: 0, s: [100, 100, 100], e: [112, 112, 100] }, { t: 60, s: [112, 112, 100], e: [100, 100, 100] }, { t: 120, s: [100, 100, 100] }] }
-                },
-                t: {
-                    d: { k: [{ t: 0, s: { s: 120, f: 'Arial-BoldMT', t: 'emc', j: 2, tr: 0, lh: 140, ls: 0, fc: [1, 1, 1], sc: [0.102, 0.4, 1], sw: 8, of: true } }] },
-                    p: {}, m: { g: 1, a: { a: 0, k: [0, 0] } }, a: []
-                }
-            },
-            {
-                ddd: 0, ind: 2, ty: 4, nm: 'Badge', sr: 1, ip: 0, op: 120, st: 0, bm: 0,
-                ks: { o: { a: 0, k: 100 }, r: { a: 0, k: 0 }, p: { a: 0, k: [256, 256, 0] }, a: { a: 0, k: [0, 0, 0] }, s: { a: 0, k: [100, 100, 100] } },
-                shapes: [{
-                    ty: 'gr',
-                    it: [
-                        { ty: 'rc', d: 1, s: { a: 0, k: [400, 220] }, p: { a: 0, k: [0, 0] }, r: { a: 0, k: 64 } },
-                        { ty: 'st', c: { a: 0, k: [1, 1, 1, 1] }, o: { a: 0, k: 100 }, w: { a: 0, k: 14 }, lc: 2, lj: 2 },
-                        { ty: 'fl', c: { a: 0, k: [0.102, 0.4, 1, 1] }, o: { a: 0, k: 100 }, r: 1 },
-                        { ty: 'tr', p: { a: 0, k: [0, 0] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] }, r: { a: 0, k: 0 }, o: { a: 0, k: 100 } }
-                    ]
-                }]
-            }
-        ]
-    };
-}
-
-function loadSample() {
-    const id = 'sample-' + Date.now();
-    S.files.push({ id, name: 'sample-emc.json', data: createSampleEmcLottie() });
-    selectFile(id);
-}
-
-async function downloadTgsFile() {
-    if (!S.editedData) return;
-    const base = (activeItem()?.name || 'emoji').replace(/\.(json|tgs|lottie)$/i, '');
-    const bytes = await gzipText(JSON.stringify(S.editedData));
-    downloadBlob(new Blob([bytes], { type: 'application/gzip' }), `${base}-edited.tgs`);
-    toast('Файл .TGS сохранён');
+function resetEditsToDefault(rerender = true) {
+    S.colorMap = {}; S.overrideAll = false; S.gradient.on = false;
+    S.text = ''; S.textScale = 1; S.textColorOn = false; S.textTarget = 'auto';
+    Object.assign(S, { offsetX: 0, offsetY: 0, scale: 1, rotation: 0 });
+    $('#overrideColorsToggle').checked = false; $('#globalColorRows').hidden = true;
+    $('#textInput').value = ''; $('#textScale').value = 1; $('#textScaleOut').textContent = '100%';
+    $('#textColorOn').checked = false; $('#textColorRows').hidden = true;
+    $('#posX').value = 0; $('#posXOut').textContent = '0';
+    $('#posY').value = 0; $('#posYOut').textContent = '0';
+    $('#posScale').value = 1; $('#posScaleOut').textContent = '1.00';
+    $('#posRot').value = 0; $('#posRotOut').textContent = '0°';
+    renderGradientUI();
+    if (rerender && S.activeItem) {
+        populateTargetSelect(S.activeItem.data);
+        renderDetectedColors();
+        applyAndRender();
+    }
 }
 
 function init() {
-    initTelegramWebApp();
+    if (tg) {
+        tg.ready();
+        tg.expand();
+        tg.disableVerticalSwipes?.();
+        tg.setHeaderColor?.('#000000');
+        tg.setBackgroundColor?.('#000000');
+        tg.BackButton?.onClick(() => showCatalogView());
+    }
 
-    const stage = $('#stageContainer');
-    const emptyStage = $('#emptyStage');
-    emptyStage.addEventListener('click', (e) => {
-        if (e.target.closest('#emptySampleBtn')) return;
-        $('#fileInput').click();
-    });
-    emptyStage.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            $('#fileInput').click();
-        }
-    });
-    $('#emptyPickBtn').addEventListener('click', (e) => { e.stopPropagation(); $('#fileInput').click(); });
-    $('#addMoreBtn').addEventListener('click', () => $('#fileInput').click());
-
-    stage.addEventListener('dragover', (e) => { e.preventDefault(); stage.classList.add('dragover'); });
-    stage.addEventListener('dragleave', () => stage.classList.remove('dragover'));
-    stage.addEventListener('drop', (e) => {
-        e.preventDefault();
-        stage.classList.remove('dragover');
-        if (e.dataTransfer.files?.length) handleFiles(e.dataTransfer.files);
-    });
-
+    $('#catalogUploadBtn').addEventListener('click', () => $('#fileInput').click());
+    $('#catalogEmptyUploadBtn').addEventListener('click', () => $('#fileInput').click());
     $('#fileInput').addEventListener('change', (e) => {
-        if (e.target.files?.length) handleFiles(e.target.files);
+        if (e.target.files?.length) handleLocalFiles(e.target.files);
         e.target.value = '';
     });
-
-    $('#sampleBtn').addEventListener('click', loadSample);
-    $('#emptySampleBtn').addEventListener('click', (e) => { e.stopPropagation(); loadSample(); });
-
-    $('#proxyStatusPill').addEventListener('click', () => {
-        if (S.files.length > 0) switchTab('telegram');
-        pingProxy();
-    });
+    $('#catalogSearch').addEventListener('input', () => renderCatalog(S.catalog));
+    $('#backToCatalogBtn').addEventListener('click', showCatalogView);
+    $('#resetAllBtn').addEventListener('click', () => resetEditsToDefault(true));
 
     $('#chatThemeBtn').addEventListener('click', () => {
         const bd = $('#chatBackdrop');
-        bd.dataset.manual = '1';
-        const next = bd.dataset.chat === 'night' ? 'day' : 'night';
+        const next = bd.dataset.chat === 'light' ? 'dark' : 'light';
         bd.dataset.chat = next;
-        $('#chatThemeBtn').textContent = next === 'night' ? 'Светлый чат' : 'Ночной чат';
+        $('#chatThemeBtn').textContent = next === 'light' ? 'Тёмный фон' : 'Светлый фон';
     });
 
     $('#packType').addEventListener('click', (e) => {
@@ -1384,38 +1397,20 @@ function init() {
         scheduleApply(0);
     });
 
-    $('#resetAllBtn').addEventListener('click', () => {
-        S.colorMap = {}; S.overrideAll = false; S.gradient.on = false;
-        S.text = ''; S.textScale = 1; S.textColorOn = false; S.textTarget = 'auto';
-        $('#overrideColorsToggle').checked = false; $('#globalColorRows').hidden = true;
-        $('#textInput').value = ''; $('#textScale').value = 1; $('#textScaleOut').textContent = '100%';
-        $('#textColorOn').checked = false; $('#textColorRows').hidden = true;
-        if (activeItem()) populateTargetSelect(activeItem().data);
-        renderGradientUI();
-        renderDetectedColors();
-        $('#posReset').click();
-    });
-
-    // Telegram и прокси
-    $('#proxyUrlInput').value = S.proxyUrl;
-    $('#proxySaveBtn').addEventListener('click', () => {
-        const val = $('#proxyUrlInput').value.trim().replace(/\/+$/, '');
-        if (!/^https?:\/\//.test(val)) {
-            toast('Укажите корректный URL с https://', true);
-            return;
-        }
-        S.proxyUrl = val;
-        localStorage.setItem(PROXY_STORAGE_KEY, val);
-        pingProxy();
-    });
-    $('#proxyPingBtn').addEventListener('click', () => pingProxy());
-
+    // Экспорт-лист
     QUICK_EMOJIS.forEach((em) => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.textContent = em;
         btn.onclick = () => { $('#tgEmojiInput').value = em; };
         $('#emojiQuick').append(btn);
+    });
+
+    $('#openSendSheetBtn').addEventListener('click', () => openExportSheet('send'));
+    $('#openPackSheetBtn').addEventListener('click', () => openExportSheet('pack'));
+    $('#sheetCloseBtn').addEventListener('click', closeExportSheet);
+    $('#exportSheetBackdrop').addEventListener('click', (e) => {
+        if (e.target === $('#exportSheetBackdrop')) closeExportSheet();
     });
 
     $('#tgSendMode').addEventListener('click', (e) => {
@@ -1426,20 +1421,25 @@ function init() {
     });
 
     $('#sendToTgBtn').addEventListener('click', sendTgsToTelegram);
-    $('#dockTgBtn').addEventListener('click', sendTgsToTelegram);
     $('#addToPackBtn').addEventListener('click', addStickerToTelegramPack);
 
-    $('#downloadTgsBtn').addEventListener('click', downloadTgsFile);
-    $('#dockTgsBtn').addEventListener('click', downloadTgsFile);
+    $('#downloadTgsBtn').addEventListener('click', async () => {
+        if (!S.editedData) return;
+        const base = (S.activeItem?.name || 'emoji').replace(/\.(json|tgs|lottie)$/i, '');
+        const bytes = await gzipText(JSON.stringify(S.editedData));
+        downloadBlob(new Blob([bytes], { type: 'application/gzip' }), `${base}-edited.tgs`);
+        toast('Файл .tgs сохранён');
+    });
+
     $('#downloadJsonBtn').addEventListener('click', () => {
         if (!S.editedData) return;
-        const base = (activeItem()?.name || 'emoji').replace(/\.(json|tgs|lottie)$/i, '');
+        const base = (S.activeItem?.name || 'emoji').replace(/\.(json|tgs|lottie)$/i, '');
         downloadBlob(new Blob([JSON.stringify(S.editedData, null, 2)], { type: 'application/json' }), `${base}-edited.json`);
-        toast('Файл .JSON сохранён');
+        toast('Файл .json сохранён');
     });
 
     setupGradient();
-    pingProxy(true);
+    loadCatalog();
 }
 
 init();
