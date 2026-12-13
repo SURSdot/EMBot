@@ -76,6 +76,7 @@ MAX_CHANNEL_FILE_BYTES = 2 * 1024 * 1024
 MAX_ADMIN_ZIP_BYTES = 15 * 1024 * 1024
 MAX_ADMIN_ZIP_FILES = 200
 MAX_CHANNEL_UNPACKED_BYTES = 4 * 1024 * 1024
+MAX_DISK_CACHE_BYTES = int(os.getenv("MAX_DISK_CACHE_BYTES", str(200 * 1024 * 1024)))
 MAX_SYNC_MESSAGES = int(os.getenv("MAX_SYNC_MESSAGES", "250"))
 ITEM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -112,13 +113,21 @@ resolved_channel_id: str | None = None
 resolved_channel_username: str | None = None
 catalog_lock = asyncio.Lock()
 sync_lock = asyncio.Lock()
+lottie_cpu_sem = asyncio.Semaphore(4)
 hydrate_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 admin_add_sessions: dict[int, dict] = {}
 sync_task: asyncio.Task | None = None
 hydrate_task: asyncio.Task | None = None
 last_sync_ts: float = 0.0
-ignored_channel_msg_ids: set[int] = set()
+ignored_channel_msg_ids: dict[int, float] = {}
 rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+def mark_ignored_channel_msg(mid: int) -> None:
+    ignored_channel_msg_ids[mid] = time.monotonic()
+    while len(ignored_channel_msg_ids) > 1000:
+        oldest = next(iter(ignored_channel_msg_ids))
+        ignored_channel_msg_ids.pop(oldest, None)
 
 
 class TelegramAPIError(RuntimeError):
@@ -177,6 +186,16 @@ def scrub(msg: str) -> str:
     return out
 
 
+def prune_rate_buckets(window_sec: int = 60) -> None:
+    now = time.monotonic()
+    for key in list(rate_buckets.keys()):
+        q = rate_buckets[key]
+        while q and now - q[0] > window_sec:
+            q.popleft()
+        if not q:
+            rate_buckets.pop(key, None)
+
+
 def check_rate_limit(bucket_key: str, limit: int, window_sec: int = 60) -> None:
     now = time.monotonic()
     q = rate_buckets[bucket_key]
@@ -185,6 +204,8 @@ def check_rate_limit(bucket_key: str, limit: int, window_sec: int = 60) -> None:
     if len(q) >= limit:
         raise HTTPException(429, "Слишком много запросов, подождите минуту")
     q.append(now)
+    if len(rate_buckets) > 256:
+        prune_rate_buckets(window_sec)
 
 
 def proxy_headers() -> dict[str, str]:
@@ -553,8 +574,12 @@ class SqliteBillingRepo:
     def _conn(self) -> sqlite3.Connection:
         return db_conn(self.db_path)
 
-    async def get_user_state(self, user_id: int) -> tuple[int, list[dict]]:
+    async def _run(self, fn):
         async with self._lock:
+            return await asyncio.to_thread(fn)
+
+    async def get_user_state(self, user_id: int) -> tuple[int, list[dict]]:
+        def _op():
             with self._conn() as conn:
                 row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
                 credits = int(row["credits"]) if row else 0
@@ -568,8 +593,10 @@ class SqliteBillingRepo:
                 ]
                 return credits, packs
 
+        return await self._run(_op)
+
     async def has_pack(self, user_id: int, short_name_lower: str) -> bool:
-        async with self._lock:
+        def _op():
             with self._conn() as conn:
                 row = conn.execute(
                     "SELECT 1 FROM user_packs WHERE user_id = ? AND lower(short_name) = ?",
@@ -577,19 +604,25 @@ class SqliteBillingRepo:
                 ).fetchone()
                 return row is not None
 
+        return await self._run(_op)
+
     async def create_invoice(self, payload: str, user_id: int, amount: int) -> None:
         now = int(time.time())
-        async with self._lock:
+
+        def _op():
             with self._conn() as conn:
                 conn.execute(
                     "INSERT INTO invoices (payload, user_id, amount, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
                     (payload, user_id, amount, now),
                 )
 
+        await self._run(_op)
+
     async def check_pre_checkout(self, payload: str, user_id: int, currency: str, total_amount: int) -> bool:
         if currency != "XTR":
             return False
-        async with self._lock:
+
+        def _op():
             with self._conn() as conn:
                 row = conn.execute(
                     "SELECT user_id, amount, status FROM invoices WHERE payload = ?",
@@ -599,11 +632,14 @@ class SqliteBillingRepo:
                     return False
                 return int(row["user_id"]) == user_id and int(row["amount"]) == total_amount and row["status"] == "pending"
 
+        return await self._run(_op)
+
     async def mark_invoice_paid(self, payload: str, user_id: int, currency: str, total_amount: int, charge_id: str) -> bool:
         if currency != "XTR" or not charge_id:
             return False
         now = int(time.time())
-        async with self._lock:
+
+        def _op():
             with self._conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 dup = conn.execute("SELECT 1 FROM invoices WHERE charge_id = ?", (charge_id,)).fetchone()
@@ -631,9 +667,12 @@ class SqliteBillingRepo:
                 conn.commit()
                 return True
 
+        return await self._run(_op)
+
     async def grant_credits(self, user_id: int, count: int) -> int:
         now = int(time.time())
-        async with self._lock:
+
+        def _op():
             with self._conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
@@ -647,11 +686,14 @@ class SqliteBillingRepo:
                 conn.commit()
                 return int(row["credits"]) if row else 0
 
+        return await self._run(_op)
+
     async def reserve_pack_credit(
         self, user_id: int, short_name: str, title: str, pack_type: str, *, now: int | None = None
     ) -> dict:
         ts = int(time.time()) if now is None else now
-        async with self._lock:
+
+        def _op():
             with self._conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 urow = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
@@ -688,11 +730,14 @@ class SqliteBillingRepo:
                 conn.commit()
                 return {"ok": True, "is_paid": False, "reservation_id": res_id, "credits": cur_credits - 1, "conflict": False}
 
+        return await self._run(_op)
+
     async def commit_pack_reservation(
         self, reservation_id: str, user_id: int, short_name: str, title: str, pack_type: str
     ) -> int:
         now = int(time.time())
-        async with self._lock:
+
+        def _op():
             with self._conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
@@ -714,9 +759,12 @@ class SqliteBillingRepo:
                 conn.commit()
                 return int(row["credits"]) if row else 0
 
+        return await self._run(_op)
+
     async def refund_pack_reservation(self, reservation_id: str, user_id: int) -> bool:
         now = int(time.time())
-        async with self._lock:
+
+        def _op():
             with self._conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 cur = conn.execute(
@@ -740,8 +788,10 @@ class SqliteBillingRepo:
                 conn.commit()
                 return True
 
+        return await self._run(_op)
+
     async def list_stale_reservations(self, cutoff_ts: int, limit: int = 50) -> list[dict]:
-        async with self._lock:
+        def _op():
             with self._conn() as conn:
                 rows = conn.execute(
                     """
@@ -754,6 +804,8 @@ class SqliteBillingRepo:
                     (cutoff_ts, limit),
                 ).fetchall()
                 return [dict(r) for r in rows]
+
+        return await self._run(_op)
 
 
 billing_repo: BillingRepository | None = None
@@ -1740,6 +1792,32 @@ def item_sort_key(item: dict) -> tuple[int, int]:
     return (0, int(item.get("updatedAt") or 0))
 
 
+def prune_disk_cache(max_bytes: int = MAX_DISK_CACHE_BYTES) -> None:
+    if max_bytes <= 0 or not ITEMS_DIR.is_dir():
+        return
+    entries: list[tuple[float, str, int]] = []
+    total = 0
+    for item_path in ITEMS_DIR.glob("*.json"):
+        if not item_path.is_file():
+            continue
+        prev_path = PREVIEWS_DIR / item_path.name
+        size = item_path.stat().st_size + (prev_path.stat().st_size if prev_path.is_file() else 0)
+        mtime = item_path.stat().st_mtime
+        entries.append((mtime, item_path.name, size))
+        total += size
+    if total <= max_bytes:
+        return
+    entries.sort(key=lambda x: x[0])
+    for _mtime, fname, size in entries:
+        if total <= max_bytes:
+            break
+        for folder in (ITEMS_DIR, PREVIEWS_DIR):
+            p = folder / fname
+            if p.is_file():
+                p.unlink(missing_ok=True)
+        total -= size
+
+
 async def write_local_template_files(
     item_id: str,
     name: str,
@@ -1748,38 +1826,51 @@ async def write_local_template_files(
     category: str = "",
     message_id: int | None = None,
 ) -> None:
-    preview_obj = make_preview_lottie(lottie_obj)
+    async with lottie_cpu_sem:
+        preview_obj, item_raw, prev_raw = await asyncio.to_thread(
+            lambda: (
+                make_preview_lottie(lottie_obj),
+                json.dumps(lottie_obj, separators=(",", ":")),
+                None,
+            )
+        )
+        prev_raw = await asyncio.to_thread(json.dumps, preview_obj, separators=(",", ":"))
+
     async with catalog_lock:
-        ITEMS_DIR.mkdir(parents=True, exist_ok=True)
-        PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+        def _write_sync():
+            ITEMS_DIR.mkdir(parents=True, exist_ok=True)
+            PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
 
-        item_path = (ITEMS_DIR / f"{item_id}.json").resolve()
-        prev_path = (PREVIEWS_DIR / f"{item_id}.json").resolve()
-        if item_path.parent != ITEMS_DIR.resolve() or prev_path.parent != PREVIEWS_DIR.resolve():
-            return
+            item_path = (ITEMS_DIR / f"{item_id}.json").resolve()
+            prev_path = (PREVIEWS_DIR / f"{item_id}.json").resolve()
+            if item_path.parent != ITEMS_DIR.resolve() or prev_path.parent != PREVIEWS_DIR.resolve():
+                return
 
-        tmp_item = item_path.with_suffix(".tmp")
-        tmp_item.write_text(json.dumps(lottie_obj, separators=(",", ":")), "utf-8")
-        os.replace(tmp_item, item_path)
+            tmp_item = item_path.with_suffix(".tmp")
+            tmp_item.write_text(item_raw, "utf-8")
+            os.replace(tmp_item, item_path)
 
-        tmp_prev = prev_path.with_suffix(".tmp")
-        tmp_prev.write_text(json.dumps(preview_obj, separators=(",", ":")), "utf-8")
-        os.replace(tmp_prev, prev_path)
+            tmp_prev = prev_path.with_suffix(".tmp")
+            tmp_prev.write_text(prev_raw, "utf-8")
+            os.replace(tmp_prev, prev_path)
 
-        items = [x for x in read_index() if x.get("id") != item_id]
-        entry = {
-            "id": item_id,
-            "name": name[:80],
-            "category": category,
-            "w": lottie_obj.get("w", 512),
-            "h": lottie_obj.get("h", 512),
-            "updatedAt": int(time.time()),
-        }
-        if message_id is not None:
-            entry["messageId"] = message_id
-        items.insert(0, entry)
-        items.sort(key=item_sort_key, reverse=True)
-        write_index_atomic(items)
+            items = [x for x in read_index() if x.get("id") != item_id]
+            entry = {
+                "id": item_id,
+                "name": name[:80],
+                "category": category,
+                "w": lottie_obj.get("w", 512),
+                "h": lottie_obj.get("h", 512),
+                "updatedAt": int(time.time()),
+            }
+            if message_id is not None:
+                entry["messageId"] = message_id
+            items.insert(0, entry)
+            items.sort(key=item_sort_key, reverse=True)
+            write_index_atomic(items)
+            prune_disk_cache()
+
+        await asyncio.to_thread(_write_sync)
 
 
 async def save_template_to_cache(
@@ -1842,37 +1933,48 @@ async def ensure_template_cached(item_id: str, row_hint: dict | None = None) -> 
     if item_path.is_file() and prev_path.is_file():
         return item_path
 
-    async with hydrate_locks[item_id]:
-        if item_path.is_file() and prev_path.is_file():
-            return item_path
+    lock = hydrate_locks[item_id]
+    try:
+        async with lock:
+            if item_path.is_file() and prev_path.is_file():
+                return item_path
 
-        if item_path.is_file() and not prev_path.is_file():
-            PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
-            orig_data = json.loads(item_path.read_text("utf-8"))
-            prev_data = make_preview_lottie(orig_data)
-            tmp_prev = prev_path.with_suffix(".tmp")
-            tmp_prev.write_text(json.dumps(prev_data, separators=(",", ":")), "utf-8")
-            os.replace(tmp_prev, prev_path)
-            return item_path
+            if item_path.is_file() and not prev_path.is_file():
+                def _regen_preview():
+                    PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+                    orig_data = json.loads(item_path.read_text("utf-8"))
+                    prev_data = make_preview_lottie(orig_data)
+                    tmp_prev = prev_path.with_suffix(".tmp")
+                    tmp_prev.write_text(json.dumps(prev_data, separators=(",", ":")), "utf-8")
+                    os.replace(tmp_prev, prev_path)
 
-        if not SUPABASE_ENABLED:
-            return None
+                async with lottie_cpu_sem:
+                    await asyncio.to_thread(_regen_preview)
+                return item_path
 
-        row = row_hint or await sb_get_template(item_id)
-        if not row or not row.get("file_id"):
-            return None
+            if not SUPABASE_ENABLED:
+                return None
 
-        file_info = await tg_retry("getFile", json={"file_id": row["file_id"]})
-        raw = await download_tg_file(file_info["file_path"])
-        lottie_obj = unpack_to_lottie_json(raw, row.get("name") or f"{item_id}.tgs")
-        await write_local_template_files(
-            item_id,
-            row.get("name") or item_id,
-            lottie_obj,
-            category=row.get("category") or "",
-            message_id=row.get("message_id"),
-        )
-        return item_path if item_path.is_file() else None
+            row = row_hint or await sb_get_template(item_id)
+            if not row or not row.get("file_id"):
+                return None
+
+            file_info = await tg_retry("getFile", json={"file_id": row["file_id"]})
+            raw = await download_tg_file(file_info["file_path"])
+            lottie_obj = await asyncio.to_thread(unpack_to_lottie_json, raw, row.get("name") or f"{item_id}.tgs")
+            await write_local_template_files(
+                item_id,
+                row.get("name") or item_id,
+                lottie_obj,
+                category=row.get("category") or "",
+                message_id=row.get("message_id"),
+            )
+            return item_path if item_path.is_file() else None
+    finally:
+        if len(hydrate_locks) > 512:
+            for k in list(hydrate_locks.keys()):
+                if not hydrate_locks[k].locked():
+                    hydrate_locks.pop(k, None)
 
 
 async def hydrate_missing_files_from_supabase(rows: list[dict]) -> None:
@@ -1970,7 +2072,7 @@ async def ingest_message(msg: dict, fallback_id: str) -> str | None:
         item_id, category, title = parse_channel_caption(caption, fallback_id, fname or f"Стикер {fallback_id}")
         file_info = await tg_retry("getFile", json={"file_id": doc["file_id"]})
         raw = await download_tg_file(file_info["file_path"])
-        lottie_obj = unpack_to_lottie_json(raw, fname or f"{item_id}.tgs")
+        lottie_obj = await asyncio.to_thread(unpack_to_lottie_json, raw, fname or f"{item_id}.tgs")
         await save_template_to_cache(
             item_id,
             title,
@@ -1991,7 +2093,7 @@ async def ingest_message(msg: dict, fallback_id: str) -> str | None:
         item_id, category, title = parse_channel_caption(caption, fallback_id, (sticker.get("emoji") or "") or fname)
         file_info = await tg_retry("getFile", json={"file_id": sticker["file_id"]})
         raw = await download_tg_file(file_info["file_path"])
-        lottie_obj = unpack_to_lottie_json(raw, fname)
+        lottie_obj = await asyncio.to_thread(unpack_to_lottie_json, raw, fname)
         await save_template_to_cache(
             item_id,
             title,
@@ -2014,7 +2116,7 @@ async def probe_max_channel_message_id(channel_ref: str) -> tuple[int, bool]:
             json={"chat_id": channel_ref, "text": ".", "disable_notification": True},
         )
         mid = int(probe["message_id"])
-        ignored_channel_msg_ids.add(mid)
+        mark_ignored_channel_msg(mid)
         try:
             await tg_retry("deleteMessage", json={"chat_id": channel_ref, "message_id": mid})
         except Exception as e:
@@ -2116,7 +2218,7 @@ async def sync_channel_history(force: bool = False) -> int:
                         },
                     )
                     if sink == channel_ref:
-                        ignored_channel_msg_ids.add(int(fwd["message_id"]))
+                        mark_ignored_channel_msg(int(fwd["message_id"]))
                     break
                 except TelegramAPIError as e:
                     desc = str(e).lower()
@@ -2220,6 +2322,22 @@ def _schedule_category_prompt(user_id: int, chat_id: int, sess: dict, delay: flo
     sess["timer_task"] = asyncio.create_task(_send_category_prompt_delayed(user_id, chat_id, sess["id"], delay))
 
 
+def _extract_admin_zip_sync(raw_zip: bytes) -> list[dict]:
+    out: list[dict] = []
+    with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+        entries = [
+            n for n in sorted(zf.namelist())
+            if not n.endswith("/") and not n.endswith("manifest.json") and n.lower().endswith((".json", ".tgs", ".lottie"))
+        ]
+        if len(entries) > MAX_ADMIN_ZIP_FILES:
+            raise ValueError(f"В архиве слишком много файлов (макс. {MAX_ADMIN_ZIP_FILES})")
+        for name in entries:
+            raw = _read_zip_entry_limited(zf, name, MAX_CHANNEL_UNPACKED_BYTES)
+            lottie_obj = unpack_to_lottie_json(raw, name)
+            out.append({"lottie": lottie_obj, "name": Path(name).name})
+    return out
+
+
 async def _collect_admin_message_into_session(msg: dict, sess: dict) -> int:
     added = 0
     doc = msg.get("document")
@@ -2231,25 +2349,15 @@ async def _collect_admin_message_into_session(msg: dict, sess: dict) -> int:
                 raise ValueError("ZIP-архив превышает 15 МБ")
             file_info = await tg_retry("getFile", json={"file_id": doc["file_id"]})
             raw_zip = await download_tg_file(file_info["file_path"], max_bytes=MAX_ADMIN_ZIP_BYTES)
-            with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
-                entries = [
-                    n for n in sorted(zf.namelist())
-                    if not n.endswith("/") and not n.endswith("manifest.json") and n.lower().endswith((".json", ".tgs", ".lottie"))
-                ]
-                if len(entries) > MAX_ADMIN_ZIP_FILES:
-                    raise ValueError(f"В архиве слишком много файлов (макс. {MAX_ADMIN_ZIP_FILES})")
-                for name in entries:
-                    raw = _read_zip_entry_limited(zf, name, MAX_CHANNEL_UNPACKED_BYTES)
-                    lottie_obj = unpack_to_lottie_json(raw, name)
-                    sess["items"].append({"lottie": lottie_obj, "name": Path(name).name})
-                    added += 1
-            return added
+            extracted = await asyncio.to_thread(_extract_admin_zip_sync, raw_zip)
+            sess["items"].extend(extracted)
+            return len(extracted)
 
         is_supported = fname.lower().endswith((".json", ".tgs", ".lottie")) or mime in {"application/x-tgsticker", "application/gzip"}
         if is_supported:
             file_info = await tg_retry("getFile", json={"file_id": doc["file_id"]})
             raw = await download_tg_file(file_info["file_path"])
-            lottie_obj = unpack_to_lottie_json(raw, fname or "sticker.tgs")
+            lottie_obj = await asyncio.to_thread(unpack_to_lottie_json, raw, fname or "sticker.tgs")
             sess["items"].append({"lottie": lottie_obj, "name": fname or "sticker.tgs"})
             return 1
 
@@ -2259,7 +2367,7 @@ async def _collect_admin_message_into_session(msg: dict, sess: dict) -> int:
             raise ValueError("Поддерживаются только анимированные стикеры (.tgs / Lottie)")
         file_info = await tg_retry("getFile", json={"file_id": sticker["file_id"]})
         raw = await download_tg_file(file_info["file_path"])
-        lottie_obj = unpack_to_lottie_json(raw, "sticker.tgs")
+        lottie_obj = await asyncio.to_thread(unpack_to_lottie_json, raw, "sticker.tgs")
         sess["items"].append({"lottie": lottie_obj, "name": sticker.get("emoji") or "sticker.tgs"})
         return 1
 
@@ -2273,7 +2381,7 @@ async def _collect_admin_message_into_session(msg: dict, sess: dict) -> int:
                 continue
             file_info = await tg_retry("getFile", json={"file_id": st["file_id"]})
             raw = await download_tg_file(file_info["file_path"])
-            lottie_obj = unpack_to_lottie_json(raw, f"{pack_name}.tgs")
+            lottie_obj = await asyncio.to_thread(unpack_to_lottie_json, raw, f"{pack_name}.tgs")
             sess["items"].append({"lottie": lottie_obj, "name": st.get("emoji") or pack_name})
             added += 1
             await asyncio.sleep(0.05)
@@ -2332,7 +2440,7 @@ async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: in
                 files={"document": (fname, payload_bytes, mime)},
             )
             mid = int(sent_msg["message_id"])
-            ignored_channel_msg_ids.add(mid)
+            mark_ignored_channel_msg(mid)
             sent_count += 1
 
             media = sent_msg.get("document") or sent_msg.get("sticker") or {}
@@ -2454,7 +2562,7 @@ async def handle_update(upd: dict) -> None:
     if post and matches_channel(post.get("chat")):
         mid = int(post["message_id"])
         if mid in ignored_channel_msg_ids:
-            ignored_channel_msg_ids.discard(mid)
+            ignored_channel_msg_ids.pop(mid, None)
             return
         fwd_chat = post.get("forward_from_chat") or {}
         if str(fwd_chat.get("id", "")) == str(post.get("chat", {}).get("id", "")):
@@ -2623,9 +2731,16 @@ async def handle_update(upd: dict) -> None:
             return
 
     if user_id in ADMIN_IDS and text == "/sync":
-        await tg("sendMessage", json={"chat_id": chat_id, "text": "Синхронизация каталога с каналом…"})
-        added = await sync_channel_history(force=True)
-        await tg("sendMessage", json={"chat_id": chat_id, "text": f"Готово. Новых: {added}, всего: {len(read_index())}"})
+        await tg("sendMessage", json={"chat_id": chat_id, "text": "Синхронизация каталога с каналом запущена в фоне…"})
+
+        async def _run_sync_notify() -> None:
+            try:
+                added = await sync_channel_history(force=True)
+                await tg("sendMessage", json={"chat_id": chat_id, "text": f"Готово. Новых: {added}, всего: {len(read_index())}"})
+            except Exception as e:
+                await tg("sendMessage", json={"chat_id": chat_id, "text": f"Ошибка синхронизации: {scrub(str(e))[:200]}"})
+
+        asyncio.create_task(_run_sync_notify())
         return
 
     if user_id in ADMIN_IDS and text == "/reload":
@@ -2666,8 +2781,52 @@ async def handle_update(upd: dict) -> None:
             await tg("sendMessage", json={"chat_id": chat_id, "text": "Укажите WEBAPP_URL в настройках сервера."})
 
 
+def _is_priority_payment_update(upd: dict) -> bool:
+    if upd.get("pre_checkout_query"):
+        return True
+    msg = upd.get("message")
+    return bool(isinstance(msg, dict) and msg.get("successful_payment"))
+
+
+def dispatch_updates_batch(
+    updates: list[dict],
+    bg_sem: asyncio.Semaphore,
+    active_tasks: set[asyncio.Task],
+) -> int:
+    max_offset = 0
+    ordered = sorted(updates, key=lambda u: 0 if _is_priority_payment_update(u) else 1)
+
+    async def _run_update(upd: dict, use_sem: bool) -> None:
+        try:
+            if use_sem:
+                async with bg_sem:
+                    await handle_update(upd)
+            else:
+                await handle_update(upd)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print("Update handler error:", scrub(str(e)))
+
+    for upd in updates:
+        uid = int(upd.get("update_id") or 0)
+        if uid + 1 > max_offset:
+            max_offset = uid + 1
+
+    for upd in ordered:
+        is_prio = _is_priority_payment_update(upd)
+        t = asyncio.create_task(_run_update(upd, not is_prio))
+        active_tasks.add(t)
+        t.add_done_callback(active_tasks.discard)
+
+    return max_offset
+
+
 async def polling_loop() -> None:
     offset = 0
+    conflict_streak = 0
+    bg_sem = asyncio.Semaphore(6)
+    active_tasks: set[asyncio.Task] = set()
     try:
         await tg("deleteWebhook", json={"drop_pending_updates": False})
         await resolve_channel()
@@ -2688,31 +2847,47 @@ async def polling_loop() -> None:
     except Exception as e:
         print("Bot init warning:", scrub(str(e)))
 
-    while True:
-        try:
-            updates = await tg(
-                "getUpdates",
-                json={
-                    "offset": offset,
-                    "timeout": 25,
-                    "allowed_updates": [
-                        "message",
-                        "channel_post",
-                        "edited_channel_post",
-                        "pre_checkout_query",
-                        "callback_query",
-                    ],
-                },
-                timeout=35.0,
-            )
-            for upd in updates:
-                offset = upd["update_id"] + 1
-                await handle_update(upd)
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            print("Polling error:", scrub(str(e)))
-            await asyncio.sleep(3)
+    try:
+        while True:
+            try:
+                updates = await tg(
+                    "getUpdates",
+                    json={
+                        "offset": offset,
+                        "timeout": 25,
+                        "allowed_updates": [
+                            "message",
+                            "channel_post",
+                            "edited_channel_post",
+                            "pre_checkout_query",
+                            "callback_query",
+                        ],
+                    },
+                    timeout=35.0,
+                )
+                conflict_streak = 0
+                if isinstance(updates, list) and updates:
+                    offset = max(offset, dispatch_updates_batch(updates, bg_sem, active_tasks))
+            except asyncio.CancelledError:
+                break
+            except TelegramAPIError as e:
+                if e.error_code == 409:
+                    conflict_streak += 1
+                    delay = min(60.0, 2.0 * (2 ** min(conflict_streak - 1, 5)))
+                    print(f"Polling 409 conflict (streak={conflict_streak}), backing off {delay}s")
+                    await asyncio.sleep(delay)
+                else:
+                    print("Polling TG error:", scrub(str(e)))
+                    await asyncio.sleep(3)
+            except Exception as e:
+                print("Polling error:", scrub(str(e)))
+                await asyncio.sleep(3)
+    finally:
+        for t in list(active_tasks):
+            if not t.done():
+                t.cancel()
+        if active_tasks:
+            await asyncio.gather(*active_tasks, return_exceptions=True)
 
 
 @asynccontextmanager
@@ -2829,15 +3004,7 @@ async def get_catalog(x_telegram_init_data: str | None = Header(default=None)):
     if cache_missing and CHANNEL_ID:
         already_running = bool(sync_task and not sync_task.done())
         if not INDEX_FILE.exists() or (not already_running and (time.monotonic() - last_sync_ts) > 15.0):
-            task = start_background_sync(force=not INDEX_FILE.exists())
-        else:
-            task = sync_task
-        if task and not task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=6.0)
-            except asyncio.TimeoutError:
-                pass
-        items = read_index()
+            start_background_sync(force=not INDEX_FILE.exists())
 
     syncing = bool(sync_task and not sync_task.done())
     return {"ok": True, "items": items, "syncing": syncing}
@@ -2880,6 +3047,12 @@ def _safe_tg_pack_error(err: Exception, *, is_paid_pack: bool = False) -> str:
     return "Внутренняя ошибка сервера при сохранении набора"
 
 
+def build_tgs_bytes_sync(orig_path: Path, req: StickerSetRequest) -> bytes:
+    orig_json = json.loads(orig_path.read_text("utf-8"))
+    edited_json = build_edited_lottie_server(orig_json, req)
+    return gzip.compress(json.dumps(edited_json, separators=(",", ":")).encode("utf-8"), compresslevel=9)
+
+
 @app.post("/api/sticker-set")
 async def sticker_set(
     req: StickerSetRequest,
@@ -2910,9 +3083,8 @@ async def sticker_set(
     pack_type = "emoji" if req.packType == "emoji" else "sticker"
 
     try:
-        orig_json = json.loads(orig_path.read_text("utf-8"))
-        edited_json = build_edited_lottie_server(orig_json, req)
-        tgs_bytes = gzip.compress(json.dumps(edited_json, separators=(",", ":")).encode("utf-8"), compresslevel=9)
+        async with lottie_cpu_sem:
+            tgs_bytes = await asyncio.to_thread(build_tgs_bytes_sync, orig_path, req)
     except Exception as e:
         print("Server Lottie build error:", scrub(str(e)))
         return {"ok": False, "error": "Не удалось собрать стикер"}
