@@ -4,12 +4,12 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>Stixy</title>
-    <link rel="icon" href="/logo.svg" type="image/svg+xml">
+    <link rel="icon" href="/styles/logo.svg" type="image/svg+xml">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Unbounded:wght@400;500;600&display=swap" rel="stylesheet">
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="/styles/style.css">
 </head>
 <body>
     <div class="app">
@@ -17,7 +17,7 @@
         <section id="catalogView" class="catalog-view">
             <header class="catalog-header">
                 <div class="brand-lockup">
-                    <img src="/logo.svg" alt="Stixy" class="brand-logo" draggable="false">
+                    <img src="/styles/logo.svg" alt="Stixy" class="brand-logo" draggable="false">
                 </div>
             </header>
 
@@ -25,6 +25,9 @@
 
             <div class="catalog-title-row">
                 <h1 class="catalog-title">Выберите стикер</h1>
+                <button type="button" id="filterBtn" class="filter-btn" aria-label="Фильтр по категории">
+                    <img src="/styles/Filters_Inactive.svg" alt="" id="filterBtnIcon" class="filter-icon" draggable="false">
+                </button>
             </div>
 
             <div id="catalogGrid" class="catalog-grid"></div>
@@ -190,6 +193,30 @@
         </section>
     </div>
 
+    <!-- Шторка: Фильтр категорий -->
+    <div id="filterSheetBackdrop" class="sheet-backdrop" hidden>
+        <div id="filterSheet" class="export-sheet" role="dialog" aria-modal="true" aria-labelledby="filterSheetTitle">
+            <div class="sheet-head">
+                <h2 id="filterSheetTitle" class="sheet-title">Выбрать категорию</h2>
+                <button type="button" id="filterSheetCloseBtn" class="close-btn" aria-label="Закрыть">
+                    <svg viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                        <path d="M1 1L13 13M13 1L1 13" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round"/>
+                    </svg>
+                </button>
+            </div>
+
+            <div id="filterViews" class="filter-views" role="radiogroup" aria-label="Категории стикеров">
+                <button type="button" class="filter-pill active" data-category="all" aria-checked="true">Все</button>
+                <button type="button" class="filter-pill" data-category="colored" aria-checked="false">Цветные</button>
+                <button type="button" class="filter-pill" data-category="monochrome" aria-checked="false">Монохром</button>
+            </div>
+
+            <div class="sheet-actions">
+                <button type="button" id="applyFilterBtn" class="primary-pill-btn">Применить</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Шторка: Добавление в пак -->
     <div id="exportSheetBackdrop" class="sheet-backdrop" hidden>
         <div id="exportSheet" class="export-sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
@@ -227,6 +254,6 @@
 
     <div id="toast" class="toast" hidden></div>
 
-    <script src="app.js"></script>
+    <script src="/js/app.js"></script>
 </body>
 </html>

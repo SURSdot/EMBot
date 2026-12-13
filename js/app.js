@@ -19,6 +19,8 @@ const S = {
     tileObserver: null,
     syncPollTimer: null,
     syncPollTries: 0,
+    activeCategory: 'all',
+    pendingCategory: 'all',
     activeItem: null,
     packType: 'emoji',
     playing: true,
@@ -39,7 +41,6 @@ const S = {
     billingPrice: 25,
     billingCredits: 0,
     userPacks: [],
-    botUsername: '',
 };
 
 const scriptCache = new Map();
@@ -156,6 +157,39 @@ function updateSliderVisual(input) {
 
 function refreshAllSliders() {
     document.querySelectorAll('.pill-slider input[type="range"]').forEach(updateSliderVisual);
+}
+
+/* ---------------- ФИЛЬТР КАТАЛОГА ---------------- */
+function updateFilterButtonIcon() {
+    const active = S.activeCategory !== 'all';
+    $('#filterBtn').classList.toggle('active', active);
+    $('#filterBtnIcon').src = active ? '/styles/Filters_Active.svg' : '/styles/Filters_Inactive.svg';
+}
+
+function renderFilterSheetPills() {
+    document.querySelectorAll('#filterViews .filter-pill').forEach((btn) => {
+        const active = btn.dataset.category === S.pendingCategory;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-checked', String(active));
+    });
+}
+
+function openFilterSheet() {
+    S.pendingCategory = S.activeCategory;
+    renderFilterSheetPills();
+    $('#filterSheetBackdrop').hidden = false;
+}
+
+function closeFilterSheet() {
+    $('#filterSheetBackdrop').hidden = true;
+}
+
+function applyCategoryFilter() {
+    S.activeCategory = S.pendingCategory;
+    updateFilterButtonIcon();
+    closeFilterSheet();
+    haptic('light');
+    renderCatalog(S.catalog, false);
 }
 
 /* ---------------- БИЛЛИНГ ЗВЁЗДАМИ ---------------- */
@@ -289,14 +323,22 @@ async function renderCatalog(items, syncing = false) {
     const grid = $('#catalogGrid');
     grid.replaceChildren();
 
-    $('#catalogEmpty').hidden = items.length > 0;
-    grid.hidden = items.length === 0;
+    const filtered = S.activeCategory === 'all'
+        ? items
+        : items.filter((it) => (it.category || '') === S.activeCategory);
 
-    if (!items.length) {
+    $('#catalogEmpty').hidden = filtered.length > 0;
+    grid.hidden = filtered.length === 0;
+
+    if (!filtered.length) {
         if (tg?.initData) {
-            $('#catalogEmptyText').textContent = syncing
-                ? 'Загружаем стикеры из канала…'
-                : 'В каталоге пока нет шаблонов';
+            if (syncing) {
+                $('#catalogEmptyText').textContent = 'Загружаем стикеры из канала…';
+            } else if (items.length > 0 && S.activeCategory !== 'all') {
+                $('#catalogEmptyText').textContent = 'В этой категории пока нет стикеров';
+            } else {
+                $('#catalogEmptyText').textContent = 'В каталоге пока нет шаблонов';
+            }
         }
         return;
     }
@@ -307,7 +349,7 @@ async function renderCatalog(items, syncing = false) {
         for (const entry of entries) {
             const tile = entry.target;
             const id = tile.dataset.id;
-            const item = items.find((x) => x.id === id);
+            const item = filtered.find((x) => x.id === id);
             if (!item) continue;
 
             if (entry.isIntersecting) {
@@ -335,7 +377,7 @@ async function renderCatalog(items, syncing = false) {
         }
     }, { rootMargin: '160px' });
 
-    for (const item of items) {
+    for (const item of filtered) {
         const cleanName = (item.name || 'Стикер').replace(/\.(json|tgs|lottie)$/i, '');
         const tile = document.createElement('button');
         tile.type = 'button';
@@ -1245,6 +1287,19 @@ function init() {
         tg.BackButton?.onClick(() => showCatalogView());
     }
 
+    $('#filterBtn').addEventListener('click', openFilterSheet);
+    $('#filterSheetCloseBtn').addEventListener('click', closeFilterSheet);
+    $('#filterSheetBackdrop').addEventListener('click', (e) => {
+        if (e.target === $('#filterSheetBackdrop')) closeFilterSheet();
+    });
+    $('#filterViews').addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-category]');
+        if (!b) return;
+        S.pendingCategory = b.dataset.category;
+        renderFilterSheetPills();
+    });
+    $('#applyFilterBtn').addEventListener('click', applyCategoryFilter);
+
     $('#backToCatalogBtn').addEventListener('click', showCatalogView);
     $('#resetAllBtn').addEventListener('click', () => {
         haptic('light');
@@ -1339,6 +1394,7 @@ function init() {
     window.addEventListener('resize', refreshAllSliders);
     styleColorPill($('#textFillBtn'), S.textFill);
     styleColorPill($('#textStrokeBtn'), S.textStroke);
+    updateFilterButtonIcon();
     refreshAllSliders();
     loadCatalog();
     loadBillingState();

@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
+STYLES_DIR = BASE_DIR / "styles"
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = str(os.environ.get("CHANNEL_ID", "")).strip()
@@ -61,15 +62,30 @@ MAX_CHANNEL_FILE_BYTES = 2 * 1024 * 1024
 MAX_CHANNEL_UNPACKED_BYTES = 4 * 1024 * 1024
 MAX_SYNC_MESSAGES = int(os.getenv("MAX_SYNC_MESSAGES", "250"))
 ITEM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 TEXT_NAME_RE = re.compile(r"textgroup|\bemc\b|emc|text|txt|word|label", re.IGNORECASE)
+STICKERSET_LINK_RE = re.compile(r"(?:t\.me/addstickers/|telegram\.me/addstickers/)([a-zA-Z0-9_]{3,64})", re.IGNORECASE)
 
-FALLBACK_LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 185 44" fill="none">
+CATEGORIES = {
+    "colored": "Цветные",
+    "monochrome": "Монохром",
+}
+
+FALLBACK_SVGS = {
+    "logo.svg": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 185 44" fill="none">
   <path d="M3.5 15.5Q9.5 11.5 15.5 12.5" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
   <path d="M34.2 4.5L35.1 9.3L39.7 11L35.4 13.3L35.2 18.2L31.7 14.8L27 16.1L29.1 11.7L26.4 7.7L31.2 8.3Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/>
   <path d="M7.5 25.8Q22 21.5 36.2 20.2C37.5 32.5 29.8 39.5 21 39.8C12.2 40 7.2 33.5 7.5 25.8Z" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="52" y="31" fill="#FFFFFF" font-family="Unbounded, Arial, sans-serif" font-size="25" font-weight="600" letter-spacing="-0.5">Stixy</text>
-</svg>"""
+</svg>""",
+    "filters_inactive.svg": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M2 3.5H14L9.5 8.8V12.6L6.5 14V8.8L2 3.5Z" stroke="#FFFFFF" stroke-width="1.4" stroke-linejoin="round"/>
+</svg>""",
+    "filters_active.svg": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M2 3.5H14L9.5 8.8V12.6L6.5 14V8.8L2 3.5Z" fill="#000000" stroke="#000000" stroke-width="1.4" stroke-linejoin="round"/>
+</svg>""",
+}
 
 TG_API = f"{RENDER_PROXY_URL}/bot{BOT_TOKEN}"
 TG_FILE = f"{RENDER_PROXY_URL}/file/bot{BOT_TOKEN}"
@@ -82,6 +98,7 @@ catalog_lock = asyncio.Lock()
 sync_lock = asyncio.Lock()
 db_lock = asyncio.Lock()
 hydrate_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+admin_add_sessions: dict[int, dict] = {}
 sync_task: asyncio.Task | None = None
 hydrate_task: asyncio.Task | None = None
 last_sync_ts: float = 0.0
@@ -204,7 +221,6 @@ def _sb_headers(prefer: str | None = None) -> dict[str, str]:
         "apikey": SUPABASE_KEY,
         "Content-Type": "application/json",
     }
-    # Legacy service_role (eyJ...) передаётся и в Bearer, а новый sb_secret_... — только в apikey
     if SUPABASE_KEY and not SUPABASE_KEY.startswith("sb_"):
         h["Authorization"] = f"Bearer {SUPABASE_KEY}"
     if prefer:
@@ -240,12 +256,24 @@ async def sb_get_template(item_id: str) -> dict | None:
 async def sb_upsert_template(row: dict) -> None:
     if not SUPABASE_ENABLED:
         return
-    await sb_request(
-        "POST",
-        "stixy_templates?on_conflict=id",
-        prefer="resolution=merge-duplicates,return=minimal",
-        json_body=row,
-    )
+    try:
+        await sb_request(
+            "POST",
+            "stixy_templates?on_conflict=id",
+            prefer="resolution=merge-duplicates,return=minimal",
+            json_body=row,
+        )
+    except Exception as e:
+        if "category" in str(e) and "category" in row:
+            fallback = {k: v for k, v in row.items() if k != "category"}
+            await sb_request(
+                "POST",
+                "stixy_templates?on_conflict=id",
+                prefer="resolution=merge-duplicates,return=minimal",
+                json_body=fallback,
+            )
+            return
+        raise
 
 
 async def sb_delete_template(item_id: str) -> None:
@@ -331,10 +359,7 @@ async def db_get_user_state(user_id: int) -> tuple[int, list[dict]]:
 
 async def db_has_pack(user_id: int, short_name_lower: str) -> bool:
     if SUPABASE_ENABLED:
-        rows = await sb_request(
-            "GET",
-            f"stixy_user_packs?user_id=eq.{user_id}&select=short_name",
-        )
+        rows = await sb_request("GET", f"stixy_user_packs?user_id=eq.{user_id}&select=short_name")
         return any((r.get("short_name") or "").lower() == short_name_lower for r in (rows or []))
 
     with db_conn() as conn:
@@ -1353,6 +1378,32 @@ def unpack_to_lottie_json(raw: bytes, filename: str) -> dict:
     return validate_lottie_dict(json.loads(raw.decode("utf-8")))
 
 
+def normalize_category(raw: str) -> str:
+    low = (raw or "").strip().lower()
+    if not low:
+        return ""
+    if "цвет" in low or low in {"color", "colored"}:
+        return "colored"
+    if "монохром" in low or low in {"mono", "monochrome", "bw"}:
+        return "monochrome"
+    return ""
+
+
+def parse_channel_caption(caption: str, fallback_id: str, fallback_name: str) -> tuple[str, str, str]:
+    lines = [ln.strip() for ln in (caption or "").splitlines() if ln.strip()]
+    if len(lines) >= 2 and ITEM_ID_RE.match(lines[0]):
+        cat = normalize_category(lines[1])
+        return lines[0], cat, (lines[0] if UUID_RE.match(lines[0]) else fallback_name)
+    if len(lines) == 1:
+        cat = normalize_category(lines[0])
+        if cat:
+            return fallback_id, cat, fallback_name
+        if UUID_RE.match(lines[0]):
+            return lines[0], "", lines[0]
+        return fallback_id, "", lines[0]
+    return fallback_id, "", fallback_name
+
+
 def read_index() -> list[dict]:
     if not INDEX_FILE.exists():
         return []
@@ -1371,15 +1422,25 @@ def write_index_atomic(items: list[dict]) -> None:
 
 
 def item_sort_key(item: dict) -> tuple[int, int]:
+    mid = item.get("messageId")
+    if isinstance(mid, int):
+        return (2, mid)
     iid = str(item.get("id", ""))
     if iid.startswith("msg_") and iid[4:].isdigit():
         return (1, int(iid[4:]))
     if iid.startswith("adm_") and iid[4:].isdigit():
-        return (2, int(iid[4:]))
+        return (1, int(iid[4:]))
     return (0, int(item.get("updatedAt") or 0))
 
 
-async def write_local_template_files(item_id: str, name: str, lottie_obj: dict) -> None:
+async def write_local_template_files(
+    item_id: str,
+    name: str,
+    lottie_obj: dict,
+    *,
+    category: str = "",
+    message_id: int | None = None,
+) -> None:
     preview_obj = make_preview_lottie(lottie_obj)
     async with catalog_lock:
         ITEMS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1399,13 +1460,17 @@ async def write_local_template_files(item_id: str, name: str, lottie_obj: dict) 
         os.replace(tmp_prev, prev_path)
 
         items = [x for x in read_index() if x.get("id") != item_id]
-        items.insert(0, {
+        entry = {
             "id": item_id,
             "name": name[:80],
+            "category": category,
             "w": lottie_obj.get("w", 512),
             "h": lottie_obj.get("h", 512),
             "updatedAt": int(time.time()),
-        })
+        }
+        if message_id is not None:
+            entry["messageId"] = message_id
+        items.insert(0, entry)
         items.sort(key=item_sort_key, reverse=True)
         write_index_atomic(items)
 
@@ -1418,17 +1483,19 @@ async def save_template_to_cache(
     file_id: str | None = None,
     file_unique_id: str | None = None,
     kind: str = "document",
+    category: str = "",
     message_id: int | None = None,
 ) -> None:
     if not ITEM_ID_RE.match(item_id):
         return
-    await write_local_template_files(item_id, name, lottie_obj)
+    await write_local_template_files(item_id, name, lottie_obj, category=category, message_id=message_id)
     if file_id and SUPABASE_ENABLED:
         await sb_upsert_template({
             "id": item_id,
             "file_id": file_id,
             "file_unique_id": file_unique_id,
             "kind": kind,
+            "category": category,
             "name": name[:80],
             "message_id": message_id,
             "w": int(lottie_obj.get("w") or 512),
@@ -1491,7 +1558,13 @@ async def ensure_template_cached(item_id: str, row_hint: dict | None = None) -> 
         file_info = await tg_retry("getFile", json={"file_id": row["file_id"]})
         raw = await download_tg_file(file_info["file_path"])
         lottie_obj = unpack_to_lottie_json(raw, row.get("name") or f"{item_id}.tgs")
-        await write_local_template_files(item_id, row.get("name") or item_id, lottie_obj)
+        await write_local_template_files(
+            item_id,
+            row.get("name") or item_id,
+            lottie_obj,
+            category=row.get("category") or "",
+            message_id=row.get("message_id"),
+        )
         return item_path if item_path.is_file() else None
 
 
@@ -1525,9 +1598,11 @@ async def restore_catalog_from_supabase() -> list[dict]:
         {
             "id": r["id"],
             "name": (r.get("name") or r["id"])[:80],
+            "category": r.get("category") or "",
             "w": r.get("w") or 512,
             "h": r.get("h") or 512,
             "updatedAt": r.get("updated_at") or int(time.time()),
+            **({"messageId": r["message_id"]} if isinstance(r.get("message_id"), int) else {}),
         }
         for r in rows
         if ITEM_ID_RE.match(str(r.get("id") or ""))
@@ -1560,14 +1635,14 @@ def seed_initial_cache() -> None:
             item_id = "seed_" + re.sub(r"[^a-zA-Z0-9_-]", "_", p.stem)[:48]
             (ITEMS_DIR / f"{item_id}.json").write_text(json.dumps(lottie_obj, separators=(",", ":")), "utf-8")
             (PREVIEWS_DIR / f"{item_id}.json").write_text(json.dumps(make_preview_lottie(lottie_obj), separators=(",", ":")), "utf-8")
-            items.append({"id": item_id, "name": p.name, "w": lottie_obj.get("w", 512), "h": lottie_obj.get("h", 512), "updatedAt": int(time.time())})
+            items.append({"id": item_id, "name": p.name, "category": "", "w": lottie_obj.get("w", 512), "h": lottie_obj.get("h", 512), "updatedAt": int(time.time())})
         except Exception as e:
             print(f"Seed skip {p.name}: {e}")
     if items:
         write_index_atomic(items)
 
 
-async def ingest_message(msg: dict, item_id: str) -> str | None:
+async def ingest_message(msg: dict, fallback_id: str) -> str | None:
     caption = (msg.get("caption") or "").strip()
     if caption.lower() == "#delete":
         return None
@@ -1584,10 +1659,11 @@ async def ingest_message(msg: dict, item_id: str) -> str | None:
             return None
         if (doc.get("file_size") or 0) > MAX_CHANNEL_FILE_BYTES:
             return None
+
+        item_id, category, title = parse_channel_caption(caption, fallback_id, fname or f"Стикер {fallback_id}")
         file_info = await tg_retry("getFile", json={"file_id": doc["file_id"]})
         raw = await download_tg_file(file_info["file_path"])
         lottie_obj = unpack_to_lottie_json(raw, fname or f"{item_id}.tgs")
-        title = caption or fname or f"Стикер {item_id}"
         await save_template_to_cache(
             item_id,
             title,
@@ -1595,6 +1671,7 @@ async def ingest_message(msg: dict, item_id: str) -> str | None:
             file_id=doc["file_id"],
             file_unique_id=doc.get("file_unique_id"),
             kind="document",
+            category=category,
             message_id=msg_id,
         )
         return item_id
@@ -1603,11 +1680,11 @@ async def ingest_message(msg: dict, item_id: str) -> str | None:
     if sticker and sticker.get("is_animated"):
         if (sticker.get("file_size") or 0) > MAX_CHANNEL_FILE_BYTES:
             return None
+        fname = f"{sticker.get('set_name') or 'sticker'}_{fallback_id}.tgs"
+        item_id, category, title = parse_channel_caption(caption, fallback_id, (sticker.get("emoji") or "") or fname)
         file_info = await tg_retry("getFile", json={"file_id": sticker["file_id"]})
         raw = await download_tg_file(file_info["file_path"])
-        fname = f"{sticker.get('set_name') or 'sticker'}_{item_id}.tgs"
         lottie_obj = unpack_to_lottie_json(raw, fname)
-        title = caption or (sticker.get("emoji") or "") or fname
         await save_template_to_cache(
             item_id,
             title,
@@ -1615,6 +1692,7 @@ async def ingest_message(msg: dict, item_id: str) -> str | None:
             file_id=sticker["file_id"],
             file_unique_id=sticker.get("file_unique_id"),
             kind="sticker",
+            category=category,
             message_id=msg_id,
         )
         return item_id
@@ -1660,22 +1738,36 @@ async def sync_channel_history(force: bool = False) -> int:
 
         chat = await resolve_channel()
         channel_ref = resolved_channel_id or CHANNEL_ID
-        existing_ids = {x.get("id") for x in read_index()}
+        existing_ids: set[str] = set()
+        existing_mids: set[int] = set()
+        for x in read_index():
+            if x.get("id"):
+                existing_ids.add(x["id"])
+            if isinstance(x.get("messageId"), int):
+                existing_mids.add(x["messageId"])
+
         if SUPABASE_ENABLED:
             try:
                 sb_rows = await sb_list_templates()
-                existing_ids.update(r["id"] for r in sb_rows if r.get("id"))
+                for r in sb_rows:
+                    if r.get("id"):
+                        existing_ids.add(r["id"])
+                    if isinstance(r.get("message_id"), int):
+                        existing_mids.add(r["message_id"])
             except Exception:
                 pass
         added = 0
 
         if chat and chat.get("pinned_message"):
             pm = chat["pinned_message"]
-            pid = f"msg_{pm['message_id']}"
-            if pid not in existing_ids:
+            pmid = int(pm["message_id"])
+            pid = f"msg_{pmid}"
+            if pmid not in existing_mids and pid not in existing_ids:
                 try:
-                    if await ingest_message(pm, pid):
-                        existing_ids.add(pid)
+                    saved = await ingest_message(pm, pid)
+                    if saved:
+                        existing_ids.add(saved)
+                        existing_mids.add(pmid)
                         added += 1
                 except Exception as e:
                     print("Pinned ingest error:", scrub(str(e)))
@@ -1699,7 +1791,7 @@ async def sync_channel_history(force: bool = False) -> int:
         misses_after_hit = 0
         for mid in id_iter:
             item_id = f"msg_{mid}"
-            if item_id in existing_ids:
+            if mid in existing_mids or item_id in existing_ids:
                 misses_after_hit = 0
                 continue
 
@@ -1733,8 +1825,10 @@ async def sync_channel_history(force: bool = False) -> int:
 
             if fwd:
                 try:
-                    if await ingest_message(fwd, item_id):
-                        existing_ids.add(item_id)
+                    saved = await ingest_message(fwd, item_id)
+                    if saved:
+                        existing_ids.add(saved)
+                        existing_mids.add(mid)
                         added += 1
                     misses_after_hit = 0
                 except Exception as e:
@@ -1770,6 +1864,184 @@ def start_background_sync(force: bool = False) -> asyncio.Task | None:
     return sync_task
 
 
+# ---------------- АДМИНСКИЙ ПОТОК /addstickers ----------------
+def _session_category_markup(session_id: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Цветные", "callback_data": f"addcat:{session_id}:colored"},
+                {"text": "Монохром", "callback_data": f"addcat:{session_id}:monochrome"},
+            ],
+            [
+                {"text": "Отмена", "callback_data": f"addcat:{session_id}:cancel"},
+            ],
+        ]
+    }
+
+
+async def _send_category_prompt_delayed(user_id: int, chat_id: int, session_id: str, delay: float) -> None:
+    try:
+        await asyncio.sleep(delay)
+        sess = admin_add_sessions.get(user_id)
+        if not sess or sess.get("id") != session_id or not sess["items"]:
+            return
+        count = len(sess["items"])
+        text = f"Получено стикеров: {count}. Выберите категорию:"
+        markup = _session_category_markup(session_id)
+        prompt_id = sess.get("prompt_msg_id")
+        if prompt_id:
+            try:
+                await tg(
+                    "editMessageText",
+                    json={"chat_id": chat_id, "message_id": prompt_id, "text": text, "reply_markup": markup},
+                )
+                return
+            except Exception:
+                pass
+        sent = await tg("sendMessage", json={"chat_id": chat_id, "text": text, "reply_markup": markup})
+        sess["prompt_msg_id"] = sent["message_id"]
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        print("Category prompt error:", scrub(str(e)))
+
+
+def _schedule_category_prompt(user_id: int, chat_id: int, sess: dict, delay: float = 0.85) -> None:
+    old_task = sess.get("timer_task")
+    if old_task and not old_task.done():
+        old_task.cancel()
+    sess["timer_task"] = asyncio.create_task(_send_category_prompt_delayed(user_id, chat_id, sess["id"], delay))
+
+
+async def _collect_admin_message_into_session(msg: dict, sess: dict) -> int:
+    added = 0
+    doc = msg.get("document")
+    if doc:
+        fname = (doc.get("file_name") or "").strip()
+        mime = (doc.get("mime_type") or "").lower()
+        if fname.lower().endswith(".zip"):
+            if (doc.get("file_size") or 0) > 15 * 1024 * 1024:
+                raise ValueError("ZIP-архив превышает 15 МБ")
+            file_info = await tg_retry("getFile", json={"file_id": doc["file_id"]})
+            raw_zip = await download_tg_file(file_info["file_path"])
+            with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+                for name in sorted(zf.namelist()):
+                    if name.endswith("/") or name.endswith("manifest.json"):
+                        continue
+                    if not name.lower().endswith((".json", ".tgs", ".lottie")):
+                        continue
+                    raw = zf.read(name)
+                    lottie_obj = unpack_to_lottie_json(raw, name)
+                    sess["items"].append({"lottie": lottie_obj, "name": Path(name).name})
+                    added += 1
+            return added
+
+        is_supported = fname.lower().endswith((".json", ".tgs", ".lottie")) or mime in {"application/x-tgsticker", "application/gzip"}
+        if is_supported:
+            file_info = await tg_retry("getFile", json={"file_id": doc["file_id"]})
+            raw = await download_tg_file(file_info["file_path"])
+            lottie_obj = unpack_to_lottie_json(raw, fname or "sticker.tgs")
+            sess["items"].append({"lottie": lottie_obj, "name": fname or "sticker.tgs"})
+            return 1
+
+    sticker = msg.get("sticker")
+    if sticker:
+        if not sticker.get("is_animated"):
+            raise ValueError("Поддерживаются только анимированные стикеры (.tgs / Lottie)")
+        file_info = await tg_retry("getFile", json={"file_id": sticker["file_id"]})
+        raw = await download_tg_file(file_info["file_path"])
+        lottie_obj = unpack_to_lottie_json(raw, "sticker.tgs")
+        sess["items"].append({"lottie": lottie_obj, "name": sticker.get("emoji") or "sticker.tgs"})
+        return 1
+
+    text = (msg.get("text") or "").strip()
+    m = STICKERSET_LINK_RE.search(text)
+    if m:
+        pack_name = m.group(1)
+        sset = await tg("getStickerSet", json={"name": pack_name})
+        for st in sset.get("stickers") or []:
+            if not st.get("is_animated"):
+                continue
+            file_info = await tg_retry("getFile", json={"file_id": st["file_id"]})
+            raw = await download_tg_file(file_info["file_path"])
+            lottie_obj = unpack_to_lottie_json(raw, f"{pack_name}.tgs")
+            sess["items"].append({"lottie": lottie_obj, "name": st.get("emoji") or pack_name})
+            added += 1
+            await asyncio.sleep(0.05)
+        if added == 0:
+            raise ValueError("В этом наборе нет анимированных (.tgs) стикеров")
+        return added
+
+    return 0
+
+
+async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: int, sess: dict, category: str) -> None:
+    if not CHANNEL_ID:
+        await tg("editMessageText", json={"chat_id": chat_id, "message_id": message_id, "text": "CHANNEL_ID не задан в настройках сервера."})
+        return
+
+    await resolve_channel()
+    channel_ref = resolved_channel_id or CHANNEL_ID
+    cat_label = CATEGORIES[category]
+    items = sess["items"]
+
+    try:
+        await tg("editMessageText", json={"chat_id": chat_id, "message_id": message_id, "text": f"Отправка в канал: 0 / {len(items)} ({cat_label})…"})
+    except Exception:
+        pass
+
+    sent_count = 0
+    for idx, entry in enumerate(items, start=1):
+        item_uuid = str(uuid.uuid4())
+        caption = f"{item_uuid}\n{cat_label}"
+        lottie_obj = entry["lottie"]
+        tgs_bytes = gzip.compress(json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8"), compresslevel=9)
+        if len(tgs_bytes) <= MAX_CHANNEL_FILE_BYTES:
+            payload_bytes = tgs_bytes
+            fname = f"{item_uuid}.tgs"
+            mime = "application/x-tgsticker"
+        else:
+            payload_bytes = json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8")
+            fname = f"{item_uuid}.json"
+            mime = "application/json"
+
+        try:
+            sent_msg = await tg_retry(
+                "sendDocument",
+                data={"chat_id": channel_ref, "caption": caption},
+                files={"document": (fname, payload_bytes, mime)},
+            )
+            mid = int(sent_msg["message_id"])
+            ignored_channel_msg_ids.add(mid)
+            doc = sent_msg.get("document") or {}
+            await save_template_to_cache(
+                item_uuid,
+                item_uuid,
+                lottie_obj,
+                file_id=doc.get("file_id"),
+                file_unique_id=doc.get("file_unique_id"),
+                kind="document",
+                category=category,
+                message_id=mid,
+            )
+            sent_count += 1
+        except Exception as e:
+            print(f"Publish item {idx} error:", scrub(str(e)))
+        await asyncio.sleep(0.35)
+
+    try:
+        await tg(
+            "editMessageText",
+            json={
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": f"Готово. Отправлено в канал: {sent_count} из {len(items)} ({cat_label}).",
+            },
+        )
+    except Exception:
+        pass
+
+
 # ---------------- ТЕЛЕГРАМ-ОБНОВЛЕНИЯ И ПЛАТЕЖИ ----------------
 async def handle_update(upd: dict) -> None:
     pre = upd.get("pre_checkout_query")
@@ -1793,6 +2065,47 @@ async def handle_update(upd: dict) -> None:
             print("answerPreCheckoutQuery error:", scrub(str(e)))
         return
 
+    cq = upd.get("callback_query")
+    if cq:
+        cq_id = cq["id"]
+        uid = int((cq.get("from") or {}).get("id", 0))
+        data_str = str(cq.get("data") or "")
+        cq_msg = cq.get("message") or {}
+        cq_chat_id = (cq_msg.get("chat") or {}).get("id")
+        cq_msg_id = cq_msg.get("message_id")
+
+        if data_str.startswith("addcat:"):
+            parts = data_str.split(":", 2)
+            if len(parts) == 3 and uid in ADMIN_IDS:
+                _, session_id, action = parts
+                sess = admin_add_sessions.get(uid)
+                if not sess or sess.get("id") != session_id:
+                    await tg("answerCallbackQuery", json={"callback_query_id": cq_id, "text": "Сессия уже завершена"})
+                    return
+                timer_task = sess.get("timer_task")
+                if timer_task and not timer_task.done():
+                    timer_task.cancel()
+
+                if action == "cancel":
+                    admin_add_sessions.pop(uid, None)
+                    await tg("answerCallbackQuery", json={"callback_query_id": cq_id, "text": "Отменено"})
+                    if cq_chat_id and cq_msg_id:
+                        await tg("editMessageText", json={"chat_id": cq_chat_id, "message_id": cq_msg_id, "text": "Добавление отменено."})
+                    return
+
+                if action in CATEGORIES:
+                    admin_add_sessions.pop(uid, None)
+                    await tg("answerCallbackQuery", json={"callback_query_id": cq_id, "text": f"Категория: {CATEGORIES[action]}"})
+                    if cq_chat_id and cq_msg_id:
+                        asyncio.create_task(_publish_session_to_channel(uid, cq_chat_id, cq_msg_id, sess, action))
+                    return
+
+        try:
+            await tg("answerCallbackQuery", json={"callback_query_id": cq_id})
+        except Exception:
+            pass
+        return
+
     post = upd.get("channel_post") or upd.get("edited_channel_post")
     if post and matches_channel(post.get("chat")):
         mid = int(post["message_id"])
@@ -1803,13 +2116,13 @@ async def handle_update(upd: dict) -> None:
         if str(fwd_chat.get("id", "")) == str(post.get("chat", {}).get("id", "")):
             return
 
-        item_id = f"msg_{mid}"
-        caption = (post.get("caption") or "").strip().lower()
-        if caption == "#delete":
-            await remove_template_from_cache(item_id)
+        fallback_id = f"msg_{mid}"
+        caption = (post.get("caption") or "").strip()
+        if caption.lower() == "#delete":
+            await remove_template_from_cache(fallback_id)
             return
         try:
-            await ingest_message(post, item_id)
+            await ingest_message(post, fallback_id)
         except Exception as e:
             print("Channel ingest error:", scrub(str(e)))
         return
@@ -1841,6 +2154,44 @@ async def handle_update(upd: dict) -> None:
             except Exception as e:
                 print("Payment receipt send error:", scrub(str(e)))
         return
+
+    if user_id in ADMIN_IDS and text == "/addstickers":
+        old = admin_add_sessions.pop(user_id, None)
+        if old and old.get("timer_task") and not old["timer_task"].done():
+            old["timer_task"].cancel()
+        admin_add_sessions[user_id] = {
+            "id": uuid.uuid4().hex[:10],
+            "items": [],
+            "prompt_msg_id": None,
+            "timer_task": None,
+        }
+        await tg(
+            "sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": "Отправьте 1 стикер или пачку стикеров (.tgs, .json, .lottie, .zip или ссылку t.me/addstickers/...).\nДля отмены — /cancel",
+            },
+        )
+        return
+
+    if user_id in ADMIN_IDS and text == "/cancel":
+        old = admin_add_sessions.pop(user_id, None)
+        if old and old.get("timer_task") and not old["timer_task"].done():
+            old["timer_task"].cancel()
+        await tg("sendMessage", json={"chat_id": chat_id, "text": "Отменено." if old else "Нет активной загрузки."})
+        return
+
+    if user_id in ADMIN_IDS and user_id in admin_add_sessions:
+        sess = admin_add_sessions[user_id]
+        try:
+            count_added = await _collect_admin_message_into_session(msg, sess)
+            if count_added > 0:
+                delay = 0.9 if msg.get("media_group_id") else 0.7
+                _schedule_category_prompt(user_id, chat_id, sess, delay=delay)
+                return
+        except Exception as e:
+            await tg("sendMessage", json={"chat_id": chat_id, "text": f"Ошибка чтения: {e}"})
+            return
 
     if user_id in ADMIN_IDS and (msg.get("document") or msg.get("sticker")):
         try:
@@ -1925,7 +2276,13 @@ async def polling_loop() -> None:
                 json={
                     "offset": offset,
                     "timeout": 25,
-                    "allowed_updates": ["message", "channel_post", "edited_channel_post", "pre_checkout_query"],
+                    "allowed_updates": [
+                        "message",
+                        "channel_post",
+                        "edited_channel_post",
+                        "pre_checkout_query",
+                        "callback_query",
+                    ],
                 },
                 timeout=35.0,
             )
@@ -1978,23 +2335,42 @@ async def security_headers(request: Request, call_next):
     return response
 
 
-def find_logo_file() -> Path | None:
-    search_roots = [BASE_DIR, Path.cwd(), BASE_DIR / "assets", BASE_DIR / "static", BASE_DIR / "img"]
+def find_svg_file(filename: str) -> Path | None:
+    target = filename.lower()
+    search_roots = [STYLES_DIR, BASE_DIR, Path.cwd(), BASE_DIR / "assets"]
     for root in search_roots:
         if not root.is_dir():
             continue
         for p in root.iterdir():
-            if p.is_file() and p.name.lower() == "logo.svg":
+            if p.is_file() and p.name.lower() == target:
                 return p
     return None
 
 
+def _svg_response(filename: str) -> Response:
+    found = find_svg_file(filename)
+    if found:
+        return FileResponse(found, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=3600"})
+    fallback = FALLBACK_SVGS.get(filename.lower())
+    if fallback:
+        return Response(content=fallback, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=300"})
+    raise HTTPException(404, "SVG not found")
+
+
+@app.get("/styles/{svg_name}")
+async def get_style_asset(svg_name: str):
+    if svg_name.lower().endswith(".svg"):
+        return _svg_response(svg_name)
+    file_path = (STYLES_DIR / svg_name).resolve()
+    if file_path.parent != STYLES_DIR.resolve() or not file_path.is_file():
+        raise HTTPException(404, "Not found")
+    media = "text/css" if svg_name.lower().endswith(".css") else "application/octet-stream"
+    return FileResponse(file_path, media_type=media)
+
+
 @app.get("/logo.svg")
 async def get_logo():
-    logo_path = find_logo_file()
-    if logo_path:
-        return FileResponse(logo_path, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=3600"})
-    return Response(content=FALLBACK_LOGO_SVG, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=300"})
+    return _svg_response("logo.svg")
 
 
 @app.get("/favicon.ico")
