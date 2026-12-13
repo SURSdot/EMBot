@@ -1991,6 +1991,9 @@ async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: in
         pass
 
     sent_count = 0
+    saved_count = 0
+    last_error = ""
+
     for idx, entry in enumerate(items, start=1):
         item_uuid = str(uuid.uuid4())
         caption = f"{item_uuid}\n{cat_label}"
@@ -1999,35 +2002,53 @@ async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: in
         if len(tgs_bytes) <= MAX_CHANNEL_FILE_BYTES:
             payload_bytes = tgs_bytes
             fname = f"{item_uuid}.tgs"
-            mime = "application/x-tgsticker"
         else:
             payload_bytes = json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8")
             fname = f"{item_uuid}.json"
-            mime = "application/json"
 
         try:
             sent_msg = await tg_retry(
                 "sendDocument",
-                data={"chat_id": channel_ref, "caption": caption},
-                files={"document": (fname, payload_bytes, mime)},
+                data={
+                    "chat_id": channel_ref,
+                    "caption": caption,
+                    "disable_content_type_detection": "true",
+                },
+                files={"document": (fname, payload_bytes, "application/octet-stream")},
             )
             mid = int(sent_msg["message_id"])
             ignored_channel_msg_ids.add(mid)
-            doc = sent_msg.get("document") or {}
+            sent_count += 1
+
+            media = sent_msg.get("document") or sent_msg.get("sticker") or {}
+            file_id = media.get("file_id")
+            if not file_id:
+                raise RuntimeError("Telegram не вернул file_id после отправки файла")
+            kind = "document" if sent_msg.get("document") else "sticker"
+
             await save_template_to_cache(
                 item_uuid,
                 item_uuid,
                 lottie_obj,
-                file_id=doc.get("file_id"),
-                file_unique_id=doc.get("file_unique_id"),
-                kind="document",
+                file_id=file_id,
+                file_unique_id=media.get("file_unique_id"),
+                kind=kind,
                 category=category,
                 message_id=mid,
             )
-            sent_count += 1
+            saved_count += 1
         except Exception as e:
-            print(f"Publish item {idx} error:", scrub(str(e)))
+            last_error = scrub(str(e))
+            print(f"Publish item {idx} error:", last_error)
         await asyncio.sleep(0.35)
+
+    summary = f"Готово. Отправлено в канал: {sent_count} из {len(items)} ({cat_label})."
+    if SUPABASE_ENABLED:
+        summary += f"\nСохранено в Supabase: {saved_count}."
+    else:
+        summary += "\nSupabase не настроен — сохранено только локально."
+    if last_error:
+        summary += f"\nОшибка: {last_error[:200]}"
 
     try:
         await tg(
@@ -2035,7 +2056,7 @@ async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: in
             json={
                 "chat_id": chat_id,
                 "message_id": message_id,
-                "text": f"Готово. Отправлено в канал: {sent_count} из {len(items)} ({cat_label}).",
+                "text": summary,
             },
         )
     except Exception:
@@ -2299,6 +2320,7 @@ async def polling_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global http_client
+    print(f"Stixy startup: supabase={SUPABASE_ENABLED}, channel={bool(CHANNEL_ID)}, cache={CACHE_DIR}")
     init_db()
     seed_initial_cache()
     http_client = httpx.AsyncClient(timeout=30.0)
