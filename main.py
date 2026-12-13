@@ -2924,11 +2924,14 @@ async def security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
-        "script-src 'self' https://telegram.org https://cdnjs.cloudflare.com; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net; "
-        "connect-src 'self' https://cdn.jsdelivr.net; "
+        "script-src 'self' https://telegram.org; "
+        "style-src 'self' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "connect-src 'self'; "
         "img-src 'self' data: blob:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
         "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org;"
     )
     return response
@@ -2956,15 +2959,26 @@ def _svg_response(filename: str) -> Response:
     raise HTTPException(404, "SVG not found")
 
 
-@app.get("/styles/{svg_name}")
-async def get_style_asset(svg_name: str):
-    if svg_name.lower().endswith(".svg"):
-        return _svg_response(svg_name)
-    file_path = (STYLES_DIR / svg_name).resolve()
-    if file_path.parent != STYLES_DIR.resolve() or not file_path.is_file():
+STYLE_MEDIA_TYPES = {
+    ".css": "text/css",
+    ".svg": "image/svg+xml",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+}
+
+
+@app.get("/styles/{asset_path:path}")
+async def get_style_asset(asset_path: str):
+    if "/" not in asset_path and asset_path.lower().endswith(".svg"):
+        return _svg_response(asset_path)
+    styles_root = STYLES_DIR.resolve()
+    file_path = (styles_root / asset_path).resolve()
+    ext = file_path.suffix.lower()
+    if not file_path.is_relative_to(styles_root) or not file_path.is_file() or ext not in STYLE_MEDIA_TYPES:
         raise HTTPException(404, "Not found")
-    media = "text/css" if svg_name.lower().endswith(".css") else "application/octet-stream"
-    return FileResponse(file_path, media_type=media)
+    headers = {"Cache-Control": "public, max-age=86400"} if ext in {".woff", ".woff2", ".ttf"} else None
+    return FileResponse(file_path, media_type=STYLE_MEDIA_TYPES[ext], headers=headers)
 
 
 @app.get("/logo.svg")

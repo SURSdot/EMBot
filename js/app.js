@@ -2,16 +2,17 @@
 
 const $ = (s) => document.querySelector(s);
 
-const LOTTIE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/bodymovin/5.12.2/lottie.min.js';
-const OPENTYPE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/opentype.js/1.3.4/opentype.min.js';
+const LOTTIE_URL = '/js/vendor/lottie.min.js';
+const OPENTYPE_URL = '/js/vendor/opentype.min.js';
 
 const FONT_URLS = [
-    { name: 'Roboto Bold', url: 'https://cdn.jsdelivr.net/npm/roboto-fontface-woff@0.8.0/fonts/roboto/Roboto-Bold.woff' },
-    { name: 'Jost', url: 'https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/jost/Jost%5Bwght%5D.ttf' },
+    { name: 'Roboto Bold', url: '/styles/fonts/Roboto-Bold.woff' },
+    { name: 'Jost', url: '/styles/fonts/Jost-wght.ttf' },
 ];
 
 const PAGE_SIZE = 12;
 const MAX_CONCURRENT_TILES = 3;
+const MAX_DATA_CACHE_ITEMS = 30;
 
 const tg = window.Telegram?.WebApp || null;
 
@@ -19,7 +20,9 @@ const S = {
     catalog: [],
     dataCache: new Map(),
     tileAnims: new Map(),
+    tileObserver: null,
     renderSeq: 0,
+    editorRenderSeq: 0,
     syncPollTimer: null,
     syncPollTries: 0,
     activeCategory: 'all',
@@ -308,12 +311,20 @@ async function fetchTemplateData(item) {
         throw new Error(err.error || 'Не удалось загрузить шаблон');
     }
     const json = await res.json();
+    if (S.dataCache.size >= MAX_DATA_CACHE_ITEMS) {
+        const oldestKey = S.dataCache.keys().next().value;
+        if (oldestKey !== undefined) S.dataCache.delete(oldestKey);
+    }
     S.dataCache.set(item.id, json);
     return json;
 }
 
 function destroyTileAnims() {
     S.renderSeq += 1;
+    if (S.tileObserver) {
+        S.tileObserver.disconnect();
+        S.tileObserver = null;
+    }
     for (const anim of S.tileAnims.values()) {
         try { anim.destroy(); } catch { /* ignore */ }
     }
@@ -396,6 +407,19 @@ async function renderCatalog(items, syncing = false) {
     await loadScript(LOTTIE_URL);
     if (seq !== S.renderSeq) return;
 
+    if (typeof IntersectionObserver === 'function') {
+        S.tileObserver = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+                const anim = S.tileAnims.get(entry.target.dataset.id);
+                if (!anim) continue;
+                try {
+                    if (entry.isIntersecting && !S.activeItem) anim.play();
+                    else anim.pause();
+                } catch { /* ignore */ }
+            }
+        }, { threshold: 0.05 });
+    }
+
     // Ограниченная очередь (3 потока) для плавной загрузки даже на слабом интернете
     let cursor = 0;
     const runWorker = async () => {
@@ -415,6 +439,7 @@ async function renderCatalog(items, syncing = false) {
                     animationData: JSON.parse(JSON.stringify(lottieJson)),
                 });
                 S.tileAnims.set(item.id, anim);
+                S.tileObserver?.observe(tile);
             } catch {
                 tile.classList.remove('loading');
             }
@@ -436,6 +461,8 @@ async function openCatalogItem(item) {
 }
 
 function showCatalogView() {
+    S.editorRenderSeq += 1;
+    S.activeItem = null;
     S.currentAnim?.destroy();
     S.currentAnim = null;
     $('#editorView').hidden = true;
@@ -566,14 +593,17 @@ async function submitPackRequest(retryAfterPay = 0) {
 
         const box = $('#packLinkResult');
         box.replaceChildren();
-        const label = document.createTextNode('Готово: ');
-        const link = document.createElement('a');
-        link.href = data.url;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        link.textContent = data.url;
-        box.append(label, link);
-        box.hidden = false;
+        const safeUrl = (typeof data.url === 'string' && data.url.startsWith('https://t.me/')) ? data.url : '';
+        if (safeUrl) {
+            const label = document.createTextNode('Готово: ');
+            const link = document.createElement('a');
+            link.href = safeUrl;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = safeUrl;
+            box.append(label, link);
+            box.hidden = false;
+        }
 
         haptic('success');
         toast(data.created ? 'Пак создан' : 'Стикер добавлен в пак');
@@ -593,16 +623,19 @@ async function ensureFont() {
     if (S.font) return S.font;
     if (!fontPromise) {
         fontPromise = (async () => {
-            await loadScript(OPENTYPE_URL);
-            for (const entry of FONT_URLS) {
-                try {
-                    const res = await fetch(entry.url);
-                    if (!res.ok) continue;
-                    const buf = await res.arrayBuffer();
-                    S.font = window.opentype.parse(buf);
-                    return S.font;
-                } catch { /* fallback */ }
-            }
+            try {
+                await loadScript(OPENTYPE_URL);
+                for (const entry of FONT_URLS) {
+                    try {
+                        const res = await fetch(entry.url);
+                        if (!res.ok) continue;
+                        const buf = await res.arrayBuffer();
+                        S.font = window.opentype.parse(buf);
+                        return S.font;
+                    } catch { /* fallback */ }
+                }
+            } catch { /* ignore */ }
+            fontPromise = null;
             return null;
         })();
     }
@@ -1186,11 +1219,14 @@ function scheduleApply(delay = 80) {
 }
 
 async function applyAndRender() {
-    if (!S.activeItem) return;
+    const seq = ++S.editorRenderSeq;
+    const item = S.activeItem;
+    if (!item) return;
     if (S.text.trim() && !S.font) await ensureFont();
     await loadScript(LOTTIE_URL);
+    if (seq !== S.editorRenderSeq || S.activeItem !== item) return;
 
-    const previewEdited = buildEditedPreviewLottie(S.activeItem.data);
+    const previewEdited = buildEditedPreviewLottie(item.data);
     const box = $('#previewBox');
     box.classList.toggle('small', S.packType === 'emoji');
     S.currentAnim?.destroy();
