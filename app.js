@@ -538,104 +538,6 @@ function collectScopes(data) {
     return scopes;
 }
 
-function listCandidateTargets(data) {
-    const list = [];
-    for (const scope of collectScopes(data)) {
-        scope.layers.forEach((layer, idx) => {
-            const scopeBonus = scope.used ? 20 : 0;
-            const nm = String(layer.nm || '');
-            const txt = layer.ty === 5 ? String(layer.t?.d?.k?.[0]?.s?.t || '') : '';
-            const isEmcText = txt.toLowerCase().includes('emc');
-            const isEmcName = /textgroup|\bemc\b|emc|text|txt|word|label/i.test(nm);
-
-            if (layer.ty === 5 || (layer.ty === 4 && Array.isArray(layer.shapes) && layer.shapes.length)) {
-                const score = (isEmcText ? 200 : 0) + (isEmcName ? 110 : 0) + (layer.ty === 5 ? 80 : 5) + scopeBonus;
-                list.push({
-                    kind: 'layer',
-                    key: `L:${scope.id}:${idx}`,
-                    scopeId: scope.id,
-                    layerIndex: idx,
-                    path: [],
-                    name: nm || `Слой ${layer.ind ?? idx + 1}`,
-                    scopeLabel: scope.label,
-                    ty: layer.ty,
-                    txt,
-                    score,
-                });
-            }
-
-            const scanGroups = (items, path) => {
-                if (!Array.isArray(items)) return;
-                items.forEach((sh, sIdx) => {
-                    if (sh?.ty !== 'gr') return;
-                    const curPath = [...path, sIdx];
-                    const gNm = String(sh.nm || '');
-                    const hasGeom = Array.isArray(sh.it) && sh.it.some((x) => x?.ty === 'sh' || x?.ty === 'rc' || x?.ty === 'el');
-                    const isTextGroup = /textgroup|\bemc\b|emc/i.test(gNm);
-                    const isTextLike = /text|txt|word|label/i.test(gNm);
-
-                    if (hasGeom || isTextGroup || isTextLike) {
-                        const score = (isTextGroup ? 160 : isTextLike ? 100 : 12) + scopeBonus;
-                        list.push({
-                            kind: 'group',
-                            key: `G:${scope.id}:${idx}:${curPath.join('.')}`,
-                            scopeId: scope.id,
-                            layerIndex: idx,
-                            path: curPath,
-                            name: `Группа «${gNm || 'без имени'}»`,
-                            scopeLabel: scope.label,
-                            ty: 'gr',
-                            txt: '',
-                            score,
-                        });
-                    }
-                    scanGroups(sh.it, curPath);
-                });
-            };
-            if (layer.ty === 4) scanGroups(layer.shapes, []);
-        });
-    }
-    return list;
-}
-
-function findSplitEmcGroup(data) {
-    for (const scope of collectScopes(data)) {
-        const byLetter = { e: null, m: null, c: null };
-        scope.layers.forEach((layer, idx) => {
-            const nm = String(layer.nm || '').trim().toLowerCase();
-            const txt = layer.ty === 5 ? String(layer.t?.d?.k?.[0]?.s?.t || '').trim().toLowerCase() : '';
-            for (const ch of ['e', 'm', 'c']) {
-                if ((nm === ch || txt === ch) && byLetter[ch] == null) byLetter[ch] = idx;
-            }
-        });
-        if (byLetter.e != null && byLetter.m != null && byLetter.c != null) {
-            return { scopeId: scope.id, indices: [byLetter.e, byLetter.m, byLetter.c] };
-        }
-    }
-    return null;
-}
-
-function resolveTarget(data) {
-    const candidates = listCandidateTargets(data);
-    const sorted = [...candidates].sort((a, b) => b.score - a.score);
-    if (sorted[0] && sorted[0].score >= 80) return { mode: 'single', target: sorted[0] };
-    const split = findSplitEmcGroup(data);
-    if (split) return { mode: 'split', split };
-    if (sorted[0]) return { mode: 'single', target: sorted[0] };
-    return null;
-}
-
-function getGroupByPath(layer, path) {
-    let cur = layer?.shapes;
-    let node = null;
-    for (const idx of path) {
-        node = Array.isArray(cur) ? cur[idx] : null;
-        if (!node) return null;
-        cur = node.it;
-    }
-    return node;
-}
-
 function walkShapes(items, fn) {
     if (!Array.isArray(items)) return;
     for (let i = 0; i < items.length; i++) {
@@ -701,6 +603,172 @@ function shapesBoundingBox(items, trStack = [], ignoreTopTr = false) {
     return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : null;
 }
 
+function analyzeShapeTree(items, ignoreTopTr = false) {
+    let shCount = 0;
+    let staticShCount = 0;
+    let animShCount = 0;
+    let hasThickStroke = false;
+    let hasGradient = false;
+    let maxScale = 100;
+    let firstFill = '';
+
+    walkShapes(items, (s) => {
+        if (s.ty === 'sh') {
+            shCount += 1;
+            if (s.ks?.a === 1) animShCount += 1;
+            else staticShCount += 1;
+        } else if (s.ty === 'st' || s.ty === 'gs') {
+            const sw = typeof s.w?.k === 'number' ? s.w.k : 0;
+            if (sw >= 6 || s.w?.a === 1) hasThickStroke = true;
+        } else if (s.ty === 'gf') {
+            hasGradient = true;
+        } else if (s.ty === 'fl' && !firstFill && Array.isArray(s.c?.k) && typeof s.c.k[0] === 'number') {
+            firstFill = rgbaToHex(s.c.k) || '';
+        } else if (s.ty === 'tr' && Array.isArray(s.s?.k) && typeof s.s.k[0] === 'number') {
+            maxScale = Math.max(maxScale, Math.abs(s.s.k[0]), Math.abs(s.s.k[1] ?? 100));
+        }
+    });
+
+    const box = shapesBoundingBox(items, [], ignoreTopTr);
+    const boxW = box ? Math.max(1, box[2] - box[0]) : 0;
+    const boxH = box ? Math.max(1, box[3] - box[1]) : 0;
+    const aspect = boxH > 0 ? boxW / boxH : 1;
+
+    let shapeScore = 0;
+    if (staticShCount >= 3 && animShCount === 0) shapeScore += 45;
+    if (staticShCount >= 4 && animShCount === 0) shapeScore += 20;
+    if (aspect >= 1.6 && boxW >= 40) shapeScore += 40;
+    if (aspect >= 2.3 && boxW >= 60) shapeScore += 20;
+    if (maxScale >= 220 && staticShCount >= 2) shapeScore += 35;
+    if (hasThickStroke) shapeScore -= 30;
+    if (hasGradient) shapeScore -= 25;
+    if (animShCount > 0) shapeScore -= 45;
+
+    const fingerprint = `sh:${shCount}|st:${hasThickStroke ? 1 : 0}|gf:${hasGradient ? 1 : 0}|c:${firstFill}`;
+    return { shapeScore, fingerprint };
+}
+
+function listCandidateTargets(data) {
+    const list = [];
+    for (const scope of collectScopes(data)) {
+        scope.layers.forEach((layer, idx) => {
+            const scopeBonus = scope.used ? 20 : 0;
+            const nm = String(layer.nm || '');
+            const txt = layer.ty === 5 ? String(layer.t?.d?.k?.[0]?.s?.t || '') : '';
+            const isEmcText = txt.toLowerCase().includes('emc');
+            const isEmcName = /textgroup|\bemc\b|emc|text|txt|word|label/i.test(nm);
+
+            if (layer.ty === 5) {
+                const score = (isEmcText ? 200 : 0) + (isEmcName ? 110 : 0) + 80 + scopeBonus;
+                list.push({
+                    kind: 'layer',
+                    key: `L:${scope.id}:${idx}`,
+                    scopeId: scope.id,
+                    layerIndex: idx,
+                    path: [],
+                    ty: 5,
+                    score,
+                    fingerprint: `T5|${txt.trim().toLowerCase()}`,
+                });
+            } else if (layer.ty === 4 && Array.isArray(layer.shapes) && layer.shapes.length) {
+                const stats = analyzeShapeTree(layer.shapes, false);
+                const allowShapeScore = layer.shapes.length === 1;
+                const score = (isEmcName ? 110 : 0)
+                    + (allowShapeScore ? stats.shapeScore : 0)
+                    + 5
+                    + scopeBonus;
+                list.push({
+                    kind: 'layer',
+                    key: `L:${scope.id}:${idx}`,
+                    scopeId: scope.id,
+                    layerIndex: idx,
+                    path: [],
+                    ty: 4,
+                    score,
+                    fingerprint: `L4|${stats.fingerprint}`,
+                });
+            }
+
+            const scanGroups = (items, path) => {
+                if (!Array.isArray(items)) return;
+                items.forEach((sh, sIdx) => {
+                    if (sh?.ty !== 'gr') return;
+                    const curPath = [...path, sIdx];
+                    const gNm = String(sh.nm || '');
+                    const hasGeom = Array.isArray(sh.it) && sh.it.some((x) => x?.ty === 'sh' || x?.ty === 'rc' || x?.ty === 'el');
+                    const isTextGroup = /textgroup|\bemc\b|emc/i.test(gNm);
+                    const isTextLike = /text|txt|word|label/i.test(gNm);
+                    const isNestedSingleRoot = path.length === 0 && items.length === 1;
+
+                    if (!isNestedSingleRoot && (hasGeom || isTextGroup || isTextLike)) {
+                        const gStats = analyzeShapeTree(sh.it, true);
+                        const score = (isTextGroup ? 160 : isTextLike ? 100 : gStats.shapeScore) + scopeBonus;
+                        list.push({
+                            kind: 'group',
+                            key: `G:${scope.id}:${idx}:${curPath.join('.')}`,
+                            scopeId: scope.id,
+                            layerIndex: idx,
+                            path: curPath,
+                            ty: 'gr',
+                            score,
+                            fingerprint: `GR|${gStats.fingerprint}`,
+                        });
+                    }
+                    scanGroups(sh.it, curPath);
+                });
+            };
+            if (layer.ty === 4) scanGroups(layer.shapes, []);
+        });
+    }
+    return list;
+}
+
+function findSplitEmcGroup(data) {
+    for (const scope of collectScopes(data)) {
+        const byLetter = { e: null, m: null, c: null };
+        scope.layers.forEach((layer, idx) => {
+            const nm = String(layer.nm || '').trim().toLowerCase();
+            const txt = layer.ty === 5 ? String(layer.t?.d?.k?.[0]?.s?.t || '').trim().toLowerCase() : '';
+            for (const ch of ['e', 'm', 'c']) {
+                if ((nm === ch || txt === ch) && byLetter[ch] == null) byLetter[ch] = idx;
+            }
+        });
+        if (byLetter.e != null && byLetter.m != null && byLetter.c != null) {
+            return { scopeId: scope.id, indices: [byLetter.e, byLetter.m, byLetter.c] };
+        }
+    }
+    return null;
+}
+
+function resolveTargets(data) {
+    const candidates = listCandidateTargets(data);
+    const sorted = [...candidates].sort((a, b) => b.score - a.score);
+    const best = sorted[0];
+
+    if (best && best.score >= 80) {
+        const siblings = sorted.filter(
+            (c) => c.score >= 80 && c.kind === best.kind && c.fingerprint === best.fingerprint
+        );
+        return { mode: 'multi', targets: siblings.length ? siblings : [best] };
+    }
+
+    const split = findSplitEmcGroup(data);
+    if (split) return { mode: 'split', split };
+    if (best) return { mode: 'multi', targets: [best] };
+    return null;
+}
+
+function getGroupByPath(layer, path) {
+    let cur = layer?.shapes;
+    let node = null;
+    for (const idx of path) {
+        node = Array.isArray(cur) ? cur[idx] : null;
+        if (!node) return null;
+        cur = node.it;
+    }
+    return node;
+}
+
 function findFirstPaint(items) {
     let fill = null, stroke = null;
     walkShapes(items, (s) => {
@@ -755,7 +823,7 @@ function buildEditedLottie(rawData) {
     const w = data.w || 512, h = data.h || 512;
     const protectedTextNodes = new WeakSet();
 
-    const resolved = resolveTarget(data);
+    const resolved = resolveTargets(data);
     const scopes = collectScopes(data);
 
     const buildTextItems = (box, origFill, origStroke, origTr) => {
@@ -793,12 +861,14 @@ function buildEditedLottie(rawData) {
         ];
     };
 
-    if (resolved?.mode === 'single') {
-        const scope = scopes.find((s) => s.id === resolved.target.scopeId);
-        const layer = scope?.layers?.[resolved.target.layerIndex];
-        if (layer) {
-            if (resolved.target.kind === 'group') {
-                const grp = getGroupByPath(layer, resolved.target.path);
+    if (resolved?.mode === 'multi') {
+        for (const target of resolved.targets) {
+            const scope = scopes.find((s) => s.id === target.scopeId);
+            const layer = scope?.layers?.[target.layerIndex];
+            if (!layer) continue;
+
+            if (target.kind === 'group') {
+                const grp = getGroupByPath(layer, target.path);
                 if (grp) {
                     protectedTextNodes.add(grp);
                     if (S.text.trim() && S.font) {
