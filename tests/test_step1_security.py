@@ -198,19 +198,19 @@ def test_sticker_set_does_not_leak_internal_error(monkeypatch, tmp_path):
     async def fake_bot_username():
         return "stixy_test_bot"
 
-    async def fake_has_pack(uid, sn):
-        return False
+    class FakeRepo:
+        async def reserve_pack_credit(self, uid, sn, title, pt, *, now=None):
+            return {"ok": False, "is_paid": False, "reservation_id": None, "credits": 0, "conflict": False}
 
-    async def fake_user_state(uid):
-        return 0, []
+        async def get_user_state(self, uid):
+            return 0, []
 
     async def fake_invoice_link(uid, title):
         raise RuntimeError("Supabase 500: internal_secret_stack_detail")
 
     monkeypatch.setattr(main, "ensure_template_cached", fake_ensure)
     monkeypatch.setattr(main, "get_bot_username", fake_bot_username)
-    monkeypatch.setattr(main, "db_has_pack", fake_has_pack)
-    monkeypatch.setattr(main, "db_get_user_state", fake_user_state)
+    monkeypatch.setattr(main, "billing_repo", FakeRepo())
     monkeypatch.setattr(main, "create_stars_invoice_link", fake_invoice_link)
 
     client = TestClient(main.app, raise_server_exceptions=False)

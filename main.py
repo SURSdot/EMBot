@@ -16,7 +16,7 @@ import zipfile
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Protocol
 from urllib.parse import parse_qsl, quote
 
 import httpx
@@ -38,17 +38,22 @@ SPACE_HOST = os.getenv("SPACE_HOST", "")
 WEBAPP_URL = os.getenv("WEBAPP_URL") or (f"https://{SPACE_HOST}" if SPACE_HOST else "")
 INIT_DATA_TTL_SEC = int(os.getenv("INIT_DATA_TTL_SEC", "7200"))
 PACK_PRICE_STARS = int(os.getenv("PACK_PRICE_STARS", "25"))
+RESERVATION_TTL_SEC = int(os.getenv("RESERVATION_TTL_SEC", "120"))
+ALLOW_SQLITE_FALLBACK = os.getenv("ALLOW_SQLITE_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _resolve_supabase_key() -> str:
+    for env_name in ("SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_KEY"):
+        val = os.getenv(env_name, "").strip()
+        if val and not val.startswith("sb_publishable_"):
+            return val
+    return ""
+
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 if SUPABASE_URL and not SUPABASE_URL.startswith(("http://", "https://")):
     SUPABASE_URL = "https://" + SUPABASE_URL
-SUPABASE_KEY = (
-    os.getenv("SUPABASE_SECRET_KEY")
-    or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-    or os.getenv("SUPABASE_KEY")
-    or os.getenv("SUPABASE_ANON_KEY")
-    or ""
-).strip()
+SUPABASE_KEY = _resolve_supabase_key()
 SUPABASE_ENABLED = bool(SUPABASE_URL and SUPABASE_KEY)
 
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
@@ -107,7 +112,6 @@ resolved_channel_id: str | None = None
 resolved_channel_username: str | None = None
 catalog_lock = asyncio.Lock()
 sync_lock = asyncio.Lock()
-db_lock = asyncio.Lock()
 hydrate_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 admin_add_sessions: dict[int, dict] = {}
 sync_task: asyncio.Task | None = None
@@ -308,22 +312,47 @@ async def sb_delete_template(item_id: str) -> None:
     await sb_request("DELETE", f"stixy_templates?id=eq.{quote(item_id, safe='')}")
 
 
-# ---------------- БАЗА ДАННЫХ ПЛАТЕЖЕЙ (SUPABASE + SQLITE FALLBACK) ----------------
-def db_conn() -> sqlite3.Connection:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_FILE, timeout=15.0)
+# ---------------- БАЗА ДАННЫХ ПЛАТЕЖЕЙ (REPOSITORY + ATOMIC RPC / SQLITE DEV) ----------------
+class BillingRepository(Protocol):
+    async def get_user_state(self, user_id: int) -> tuple[int, list[dict]]: ...
+    async def has_pack(self, user_id: int, short_name_lower: str) -> bool: ...
+    async def create_invoice(self, payload: str, user_id: int, amount: int) -> None: ...
+    async def check_pre_checkout(self, payload: str, user_id: int, currency: str, total_amount: int) -> bool: ...
+    async def mark_invoice_paid(self, payload: str, user_id: int, currency: str, total_amount: int, charge_id: str) -> bool: ...
+    async def grant_credits(self, user_id: int, count: int) -> int: ...
+    async def reserve_pack_credit(
+        self, user_id: int, short_name: str, title: str, pack_type: str, *, now: int | None = None
+    ) -> dict: ...
+    async def commit_pack_reservation(
+        self, reservation_id: str, user_id: int, short_name: str, title: str, pack_type: str
+    ) -> int: ...
+    async def refund_pack_reservation(self, reservation_id: str, user_id: int) -> bool: ...
+    async def list_stale_reservations(self, cutoff_ts: int, limit: int = 50) -> list[dict]: ...
+
+
+def validate_storage_config() -> None:
+    if (SPACE_HOST or os.getenv("ENV", "").lower() == "production") and not SUPABASE_ENABLED and not ALLOW_SQLITE_FALLBACK:
+        raise RuntimeError(
+            "Supabase is required in production (set SUPABASE_URL and SUPABASE_SECRET_KEY / SUPABASE_SERVICE_ROLE_KEY, or ALLOW_SQLITE_FALLBACK=1 for dev)"
+        )
+
+
+def db_conn(db_path: Path | None = None) -> sqlite3.Connection:
+    target = db_path or DB_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(target, timeout=15.0)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def init_db() -> None:
-    with db_conn() as conn:
+def init_db(db_path: Path | None = None) -> None:
+    with db_conn(db_path) as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
-                credits INTEGER NOT NULL DEFAULT 0,
+                credits INTEGER NOT NULL DEFAULT 0 CHECK (credits >= 0),
                 updated_at INTEGER NOT NULL
             )
             """
@@ -342,10 +371,16 @@ def init_db() -> None:
         )
         conn.execute(
             """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_user_packs_lower_name
+            ON user_packs (user_id, lower(short_name))
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS invoices (
                 payload TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL,
-                amount INTEGER NOT NULL,
+                amount INTEGER NOT NULL CHECK (amount > 0),
                 status TEXT NOT NULL DEFAULT 'pending',
                 charge_id TEXT UNIQUE,
                 created_at INTEGER NOT NULL,
@@ -353,10 +388,31 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pack_reservations (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                short_name TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                pack_type TEXT NOT NULL DEFAULT 'emoji',
+                status TEXT NOT NULL DEFAULT 'reserved',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_pack_res_active
+            ON pack_reservations (user_id, lower(short_name))
+            WHERE status = 'reserved'
+            """
+        )
 
 
-async def db_get_user_state(user_id: int) -> tuple[int, list[dict]]:
-    if SUPABASE_ENABLED:
+class SupabaseBillingRepo:
+    async def get_user_state(self, user_id: int) -> tuple[int, list[dict]]:
         u_rows = await sb_request("GET", f"stixy_users?user_id=eq.{user_id}&select=credits&limit=1")
         credits = int(u_rows[0]["credits"]) if u_rows else 0
         p_rows = await sb_request(
@@ -369,36 +425,12 @@ async def db_get_user_state(user_id: int) -> tuple[int, list[dict]]:
         ]
         return credits, packs
 
-    with db_conn() as conn:
-        row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
-        credits = int(row["credits"]) if row else 0
-        rows = conn.execute(
-            "SELECT short_name, title, pack_type FROM user_packs WHERE user_id = ? ORDER BY created_at DESC",
-            (user_id,),
-        ).fetchall()
-        packs = [
-            {"shortName": r["short_name"], "title": r["title"], "packType": r["pack_type"]}
-            for r in rows
-        ]
-        return credits, packs
-
-
-async def db_has_pack(user_id: int, short_name_lower: str) -> bool:
-    if SUPABASE_ENABLED:
+    async def has_pack(self, user_id: int, short_name_lower: str) -> bool:
         rows = await sb_request("GET", f"stixy_user_packs?user_id=eq.{user_id}&select=short_name")
         return any((r.get("short_name") or "").lower() == short_name_lower for r in (rows or []))
 
-    with db_conn() as conn:
-        row = conn.execute(
-            "SELECT 1 FROM user_packs WHERE user_id = ? AND lower(short_name) = ?",
-            (user_id, short_name_lower),
-        ).fetchone()
-        return row is not None
-
-
-async def db_create_invoice(payload: str, user_id: int, amount: int) -> None:
-    now = int(time.time())
-    if SUPABASE_ENABLED:
+    async def create_invoice(self, payload: str, user_id: int, amount: int) -> None:
+        now = int(time.time())
         await sb_request(
             "POST",
             "stixy_invoices",
@@ -411,19 +443,10 @@ async def db_create_invoice(payload: str, user_id: int, amount: int) -> None:
                 "created_at": now,
             },
         )
-        return
 
-    with db_conn() as conn:
-        conn.execute(
-            "INSERT INTO invoices (payload, user_id, amount, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
-            (payload, user_id, amount, now),
-        )
-
-
-async def db_check_pre_checkout(payload: str, user_id: int, currency: str, total_amount: int) -> bool:
-    if currency != "XTR":
-        return False
-    if SUPABASE_ENABLED:
+    async def check_pre_checkout(self, payload: str, user_id: int, currency: str, total_amount: int) -> bool:
+        if currency != "XTR":
+            return False
         rows = await sb_request(
             "GET",
             f"stixy_invoices?payload=eq.{quote(payload, safe='')}&select=user_id,amount,status&limit=1",
@@ -433,144 +456,344 @@ async def db_check_pre_checkout(payload: str, user_id: int, currency: str, total
         row = rows[0]
         return int(row["user_id"]) == user_id and int(row["amount"]) == total_amount and row["status"] == "pending"
 
-    with db_conn() as conn:
-        row = conn.execute(
-            "SELECT user_id, amount, status FROM invoices WHERE payload = ?",
-            (payload,),
-        ).fetchone()
-        if not row:
+    async def mark_invoice_paid(self, payload: str, user_id: int, currency: str, total_amount: int, charge_id: str) -> bool:
+        if currency != "XTR" or not charge_id:
             return False
-        return int(row["user_id"]) == user_id and int(row["amount"]) == total_amount and row["status"] == "pending"
+        res = await sb_request(
+            "POST",
+            "rpc/stixy_mark_invoice_paid",
+            json_body={
+                "p_payload": payload,
+                "p_user_id": user_id,
+                "p_currency": currency,
+                "p_amount": total_amount,
+                "p_charge_id": charge_id,
+                "p_now": int(time.time()),
+            },
+        )
+        return bool(res)
+
+    async def grant_credits(self, user_id: int, count: int) -> int:
+        res = await sb_request(
+            "POST",
+            "rpc/stixy_grant_credits",
+            json_body={"p_user_id": user_id, "p_delta": count, "p_now": int(time.time())},
+        )
+        return int(res or 0)
+
+    async def reserve_pack_credit(
+        self, user_id: int, short_name: str, title: str, pack_type: str, *, now: int | None = None
+    ) -> dict:
+        ts = int(time.time()) if now is None else now
+        try:
+            rows = await sb_request(
+                "POST",
+                "rpc/stixy_reserve_pack_credit",
+                json_body={
+                    "p_user_id": user_id,
+                    "p_short_name": short_name,
+                    "p_title": title[:64],
+                    "p_pack_type": pack_type,
+                    "p_now": ts,
+                },
+            )
+        except RuntimeError as e:
+            if "RESERVATION_CONFLICT" in str(e):
+                return {"ok": False, "is_paid": False, "reservation_id": None, "credits": 0, "conflict": True}
+            raise
+        row = rows[0] if isinstance(rows, list) and rows else {}
+        return {
+            "ok": bool(row.get("ok")),
+            "is_paid": bool(row.get("is_paid")),
+            "reservation_id": row.get("reservation_id"),
+            "credits": int(row.get("credits") or 0),
+            "conflict": bool(row.get("conflict")),
+        }
+
+    async def commit_pack_reservation(
+        self, reservation_id: str, user_id: int, short_name: str, title: str, pack_type: str
+    ) -> int:
+        res = await sb_request(
+            "POST",
+            "rpc/stixy_commit_pack_reservation",
+            json_body={
+                "p_reservation_id": reservation_id,
+                "p_user_id": user_id,
+                "p_short_name": short_name,
+                "p_title": title[:64],
+                "p_pack_type": pack_type,
+                "p_now": int(time.time()),
+            },
+        )
+        return int(res or 0)
+
+    async def refund_pack_reservation(self, reservation_id: str, user_id: int) -> bool:
+        rows = await sb_request(
+            "POST",
+            "rpc/stixy_refund_pack_reservation",
+            json_body={"p_reservation_id": reservation_id, "p_user_id": user_id, "p_now": int(time.time())},
+        )
+        row = rows[0] if isinstance(rows, list) and rows else {}
+        return bool(row.get("refunded"))
+
+    async def list_stale_reservations(self, cutoff_ts: int, limit: int = 50) -> list[dict]:
+        rows = await sb_request(
+            "POST",
+            "rpc/stixy_list_stale_reservations",
+            json_body={"p_cutoff": cutoff_ts, "p_limit": limit},
+        )
+        return rows if isinstance(rows, list) else []
+
+
+class SqliteBillingRepo:
+    def __init__(self, db_path: Path | None = None):
+        self.db_path = db_path
+        self._lock = asyncio.Lock()
+
+    def _conn(self) -> sqlite3.Connection:
+        return db_conn(self.db_path)
+
+    async def get_user_state(self, user_id: int) -> tuple[int, list[dict]]:
+        async with self._lock:
+            with self._conn() as conn:
+                row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                credits = int(row["credits"]) if row else 0
+                rows = conn.execute(
+                    "SELECT short_name, title, pack_type FROM user_packs WHERE user_id = ? ORDER BY created_at DESC",
+                    (user_id,),
+                ).fetchall()
+                packs = [
+                    {"shortName": r["short_name"], "title": r["title"], "packType": r["pack_type"]}
+                    for r in rows
+                ]
+                return credits, packs
+
+    async def has_pack(self, user_id: int, short_name_lower: str) -> bool:
+        async with self._lock:
+            with self._conn() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM user_packs WHERE user_id = ? AND lower(short_name) = ?",
+                    (user_id, short_name_lower),
+                ).fetchone()
+                return row is not None
+
+    async def create_invoice(self, payload: str, user_id: int, amount: int) -> None:
+        now = int(time.time())
+        async with self._lock:
+            with self._conn() as conn:
+                conn.execute(
+                    "INSERT INTO invoices (payload, user_id, amount, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+                    (payload, user_id, amount, now),
+                )
+
+    async def check_pre_checkout(self, payload: str, user_id: int, currency: str, total_amount: int) -> bool:
+        if currency != "XTR":
+            return False
+        async with self._lock:
+            with self._conn() as conn:
+                row = conn.execute(
+                    "SELECT user_id, amount, status FROM invoices WHERE payload = ?",
+                    (payload,),
+                ).fetchone()
+                if not row:
+                    return False
+                return int(row["user_id"]) == user_id and int(row["amount"]) == total_amount and row["status"] == "pending"
+
+    async def mark_invoice_paid(self, payload: str, user_id: int, currency: str, total_amount: int, charge_id: str) -> bool:
+        if currency != "XTR" or not charge_id:
+            return False
+        now = int(time.time())
+        async with self._lock:
+            with self._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                dup = conn.execute("SELECT 1 FROM invoices WHERE charge_id = ?", (charge_id,)).fetchone()
+                if dup:
+                    conn.rollback()
+                    return False
+                cur = conn.execute(
+                    """
+                    UPDATE invoices
+                    SET status = 'paid', charge_id = ?, paid_at = ?
+                    WHERE payload = ? AND user_id = ? AND amount = ? AND status = 'pending'
+                    """,
+                    (charge_id, now, payload, user_id, total_amount),
+                )
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return False
+                conn.execute(
+                    """
+                    INSERT INTO users (user_id, credits, updated_at) VALUES (?, 1, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET credits = credits + 1, updated_at = excluded.updated_at
+                    """,
+                    (user_id, now),
+                )
+                conn.commit()
+                return True
+
+    async def grant_credits(self, user_id: int, count: int) -> int:
+        now = int(time.time())
+        async with self._lock:
+            with self._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO users (user_id, credits, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET credits = MAX(0, credits + ?), updated_at = excluded.updated_at
+                    """,
+                    (user_id, max(0, count), now, count),
+                )
+                row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                conn.commit()
+                return int(row["credits"]) if row else 0
+
+    async def reserve_pack_credit(
+        self, user_id: int, short_name: str, title: str, pack_type: str, *, now: int | None = None
+    ) -> dict:
+        ts = int(time.time()) if now is None else now
+        async with self._lock:
+            with self._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                urow = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                cur_credits = int(urow["credits"]) if urow else 0
+                prow = conn.execute(
+                    "SELECT 1 FROM user_packs WHERE user_id = ? AND lower(short_name) = ?",
+                    (user_id, short_name.lower()),
+                ).fetchone()
+                if prow:
+                    conn.commit()
+                    return {"ok": True, "is_paid": True, "reservation_id": None, "credits": cur_credits, "conflict": False}
+
+                cur = conn.execute(
+                    "UPDATE users SET credits = credits - 1, updated_at = ? WHERE user_id = ? AND credits > 0",
+                    (ts, user_id),
+                )
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return {"ok": False, "is_paid": False, "reservation_id": None, "credits": 0, "conflict": False}
+
+                res_id = str(uuid.uuid4())
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO pack_reservations (id, user_id, short_name, title, pack_type, status, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, 'reserved', ?, ?)
+                        """,
+                        (res_id, user_id, short_name, title[:64], pack_type, ts, ts),
+                    )
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+                    return {"ok": False, "is_paid": False, "reservation_id": None, "credits": cur_credits, "conflict": True}
+
+                conn.commit()
+                return {"ok": True, "is_paid": False, "reservation_id": res_id, "credits": cur_credits - 1, "conflict": False}
+
+    async def commit_pack_reservation(
+        self, reservation_id: str, user_id: int, short_name: str, title: str, pack_type: str
+    ) -> int:
+        now = int(time.time())
+        async with self._lock:
+            with self._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    UPDATE pack_reservations
+                    SET status = 'committed', updated_at = ?
+                    WHERE id = ? AND user_id = ? AND status IN ('reserved', 'committed')
+                    """,
+                    (now, reservation_id, user_id),
+                )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO user_packs (user_id, short_name, title, pack_type, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (user_id, short_name, title[:64], pack_type, now),
+                )
+                row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                conn.commit()
+                return int(row["credits"]) if row else 0
+
+    async def refund_pack_reservation(self, reservation_id: str, user_id: int) -> bool:
+        now = int(time.time())
+        async with self._lock:
+            with self._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    """
+                    UPDATE pack_reservations
+                    SET status = 'refunded', updated_at = ?
+                    WHERE id = ? AND user_id = ? AND status = 'reserved'
+                    """,
+                    (now, reservation_id, user_id),
+                )
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return False
+                conn.execute(
+                    """
+                    INSERT INTO users (user_id, credits, updated_at) VALUES (?, 1, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET credits = credits + 1, updated_at = excluded.updated_at
+                    """,
+                    (user_id, now),
+                )
+                conn.commit()
+                return True
+
+    async def list_stale_reservations(self, cutoff_ts: int, limit: int = 50) -> list[dict]:
+        async with self._lock:
+            with self._conn() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, user_id, short_name, title, pack_type, created_at
+                    FROM pack_reservations
+                    WHERE status = 'reserved' AND created_at <= ?
+                    ORDER BY created_at ASC
+                    LIMIT ?
+                    """,
+                    (cutoff_ts, limit),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+
+billing_repo: BillingRepository | None = None
+_supabase_repo = SupabaseBillingRepo()
+_sqlite_repo = SqliteBillingRepo()
+
+
+def get_billing_repo() -> BillingRepository:
+    if billing_repo is not None:
+        return billing_repo
+    return _supabase_repo if SUPABASE_ENABLED else _sqlite_repo
+
+
+async def db_get_user_state(user_id: int) -> tuple[int, list[dict]]:
+    return await get_billing_repo().get_user_state(user_id)
+
+
+async def db_has_pack(user_id: int, short_name_lower: str) -> bool:
+    return await get_billing_repo().has_pack(user_id, short_name_lower)
+
+
+async def db_create_invoice(payload: str, user_id: int, amount: int) -> None:
+    await get_billing_repo().create_invoice(payload, user_id, amount)
+
+
+async def db_check_pre_checkout(payload: str, user_id: int, currency: str, total_amount: int) -> bool:
+    return await get_billing_repo().check_pre_checkout(payload, user_id, currency, total_amount)
 
 
 async def db_mark_invoice_paid(payload: str, user_id: int, currency: str, total_amount: int, charge_id: str) -> bool:
-    if currency != "XTR" or not charge_id:
-        return False
-    now = int(time.time())
-    if SUPABASE_ENABLED:
-        dup = await sb_request("GET", f"stixy_invoices?charge_id=eq.{quote(charge_id, safe='')}&select=payload&limit=1")
-        if dup:
-            return False
-        updated = await sb_request(
-            "PATCH",
-            f"stixy_invoices?payload=eq.{quote(payload, safe='')}&user_id=eq.{user_id}&amount=eq.{total_amount}&status=eq.pending",
-            prefer="return=representation",
-            json_body={"status": "paid", "charge_id": charge_id, "paid_at": now},
-        )
-        if not updated:
-            return False
-        u_rows = await sb_request("GET", f"stixy_users?user_id=eq.{user_id}&select=credits&limit=1")
-        cur = int(u_rows[0]["credits"]) if u_rows else 0
-        await sb_request(
-            "POST",
-            "stixy_users?on_conflict=user_id",
-            prefer="resolution=merge-duplicates,return=minimal",
-            json_body={"user_id": user_id, "credits": cur + 1, "updated_at": now},
-        )
-        return True
-
-    with db_conn() as conn:
-        dup = conn.execute("SELECT 1 FROM invoices WHERE charge_id = ?", (charge_id,)).fetchone()
-        if dup:
-            return False
-        row = conn.execute(
-            "SELECT user_id, amount, status FROM invoices WHERE payload = ?",
-            (payload,),
-        ).fetchone()
-        if not row or int(row["user_id"]) != user_id or int(row["amount"]) != total_amount or row["status"] != "pending":
-            return False
-        conn.execute(
-            "UPDATE invoices SET status = 'paid', charge_id = ?, paid_at = ? WHERE payload = ?",
-            (charge_id, now, payload),
-        )
-        conn.execute(
-            """
-            INSERT INTO users (user_id, credits, updated_at) VALUES (?, 1, ?)
-            ON CONFLICT(user_id) DO UPDATE SET credits = credits + 1, updated_at = excluded.updated_at
-            """,
-            (user_id, now),
-        )
-        return True
+    return await get_billing_repo().mark_invoice_paid(payload, user_id, currency, total_amount, charge_id)
 
 
 async def db_grant_credits(user_id: int, count: int) -> int:
-    now = int(time.time())
-    if SUPABASE_ENABLED:
-        u_rows = await sb_request("GET", f"stixy_users?user_id=eq.{user_id}&select=credits&limit=1")
-        cur = int(u_rows[0]["credits"]) if u_rows else 0
-        new_bal = max(0, cur + count)
-        await sb_request(
-            "POST",
-            "stixy_users?on_conflict=user_id",
-            prefer="resolution=merge-duplicates,return=minimal",
-            json_body={"user_id": user_id, "credits": new_bal, "updated_at": now},
-        )
-        return new_bal
-
-    with db_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO users (user_id, credits, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET credits = MAX(0, credits + ?), updated_at = excluded.updated_at
-            """,
-            (user_id, max(0, count), now, count),
-        )
-        row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
-        return int(row["credits"]) if row else 0
-
-
-async def db_consume_credit_and_register_pack(user_id: int, short_name: str, title: str, pack_type: str) -> int:
-    now = int(time.time())
-    if SUPABASE_ENABLED:
-        u_rows = await sb_request("GET", f"stixy_users?user_id=eq.{user_id}&select=credits&limit=1")
-        credits = int(u_rows[0]["credits"]) if u_rows else 0
-        if credits <= 0:
-            raise RuntimeError("Недостаточно оплаченных паков")
-        res = await sb_request(
-            "PATCH",
-            f"stixy_users?user_id=eq.{user_id}&credits=gt.0",
-            prefer="return=representation",
-            json_body={"credits": credits - 1, "updated_at": now},
-        )
-        if not res:
-            raise RuntimeError("Недостаточно оплаченных паков")
-        await sb_request(
-            "POST",
-            "stixy_user_packs?on_conflict=user_id,short_name",
-            prefer="resolution=merge-duplicates,return=minimal",
-            json_body={
-                "user_id": user_id,
-                "short_name": short_name,
-                "title": title[:64],
-                "pack_type": pack_type,
-                "created_at": now,
-            },
-        )
-        return int(res[0]["credits"])
-
-    with db_conn() as conn:
-        row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
-        credits = int(row["credits"]) if row else 0
-        if credits <= 0:
-            raise RuntimeError("Недостаточно оплаченных паков")
-        conn.execute(
-            "UPDATE users SET credits = credits - 1, updated_at = ? WHERE user_id = ? AND credits > 0",
-            (now, user_id),
-        )
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO user_packs (user_id, short_name, title, pack_type, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (user_id, short_name, title[:64], pack_type, now),
-        )
-        return credits - 1
+    return await get_billing_repo().grant_credits(user_id, count)
 
 
 async def create_stars_invoice_link(user_id: int, pack_title: str) -> str:
     payload = f"stixy:{user_id}:{uuid.uuid4().hex[:16]}"
-    async with db_lock:
-        await db_create_invoice(payload, user_id, PACK_PRICE_STARS)
+    await db_create_invoice(payload, user_id, PACK_PRICE_STARS)
     clean_title = (pack_title or "Мой стикерпак").strip()[:32]
     url = await tg(
         "createInvoiceLink",
@@ -584,6 +807,41 @@ async def create_stars_invoice_link(user_id: int, pack_title: str) -> str:
         },
     )
     return str(url)
+
+
+async def reconcile_stale_reservations(ttl_sec: int = RESERVATION_TTL_SEC) -> int:
+    repo = get_billing_repo()
+    cutoff = int(time.time()) - ttl_sec
+    stale = await repo.list_stale_reservations(cutoff, limit=50)
+    processed = 0
+    for row in stale:
+        res_id = str(row["id"])
+        uid = int(row["user_id"])
+        short_name = str(row["short_name"])
+        title = str(row.get("title") or "Мои стикеры")
+        pack_type = str(row.get("pack_type") or "emoji")
+        try:
+            await tg("getStickerSet", json={"name": short_name})
+            await repo.commit_pack_reservation(res_id, uid, short_name, title, pack_type)
+            processed += 1
+        except TelegramAPIError as e:
+            if "STICKERSET_INVALID" in str(e).upper():
+                await repo.refund_pack_reservation(res_id, uid)
+                processed += 1
+        except Exception as e:
+            print("Reservation reconcile warning:", scrub(str(e)))
+    return processed
+
+
+async def reconciliation_loop() -> None:
+    while True:
+        try:
+            await asyncio.sleep(60)
+            await reconcile_stale_reservations()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print("Reconciliation loop error:", scrub(str(e)))
 
 
 # ---------------- ЗАЩИТА ПРЕВЬЮ И СЕРВЕРНАЯ СБОРКА LOTTIE ----------------
@@ -2131,15 +2389,21 @@ async def handle_update(upd: dict) -> None:
         payload = pre.get("invoice_payload", "")
         currency = pre.get("currency", "")
         total = int(pre.get("total_amount") or 0)
-        async with db_lock:
+        ok = False
+        err_msg = "Счёт устарел или недействителен"
+        try:
             ok = await db_check_pre_checkout(payload, uid, currency, total)
+        except Exception as e:
+            print("db_check_pre_checkout error:", scrub(str(e)))
+            ok = False
+            err_msg = "Временная ошибка проверки счёта, попробуйте ещё раз"
         try:
             if ok:
                 await tg("answerPreCheckoutQuery", json={"pre_checkout_query_id": qid, "ok": True})
             else:
                 await tg(
                     "answerPreCheckoutQuery",
-                    json={"pre_checkout_query_id": qid, "ok": False, "error_message": "Счёт устарел или недействителен"},
+                    json={"pre_checkout_query_id": qid, "ok": False, "error_message": err_msg},
                 )
         except Exception as e:
             print("answerPreCheckoutQuery error:", scrub(str(e)))
@@ -2220,8 +2484,7 @@ async def handle_update(upd: dict) -> None:
         charge_id = sp.get("telegram_payment_charge_id", "")
         currency = sp.get("currency", "")
         total = int(sp.get("total_amount") or 0)
-        async with db_lock:
-            credited = await db_mark_invoice_paid(payload, user_id, currency, total, charge_id)
+        credited = await db_mark_invoice_paid(payload, user_id, currency, total, charge_id)
         if credited:
             try:
                 await tg(
@@ -2374,8 +2637,7 @@ async def handle_update(upd: dict) -> None:
         parts = text.split()
         target_uid = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else user_id
         amount = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else 1
-        async with db_lock:
-            new_bal = await db_grant_credits(target_uid, amount)
+        new_bal = await db_grant_credits(target_uid, amount)
         await tg("sendMessage", json={"chat_id": chat_id, "text": f"Пользователю {target_uid} начислено: {amount}. Баланс паков: {new_bal}"})
         return
 
@@ -2456,15 +2718,18 @@ async def polling_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global http_client
+    validate_storage_config()
     print(f"Stixy startup: supabase={SUPABASE_ENABLED}, channel={bool(CHANNEL_ID)}, cache={CACHE_DIR}")
-    init_db()
+    if not SUPABASE_ENABLED:
+        init_db()
     seed_initial_cache()
     http_client = httpx.AsyncClient(timeout=30.0)
     task = asyncio.create_task(polling_loop())
+    reconcile_task = asyncio.create_task(reconciliation_loop())
     try:
         yield
     finally:
-        for bg in (sync_task, hydrate_task):
+        for bg in (sync_task, hydrate_task, reconcile_task):
             if bg and not bg.done():
                 bg.cancel()
                 await asyncio.gather(bg, return_exceptions=True)
@@ -2547,8 +2812,7 @@ async def get_billing(x_telegram_init_data: str | None = Header(default=None)):
     user = verify_init_data(x_telegram_init_data)
     uid = int(user["id"])
     check_rate_limit(f"bill:{uid}", limit=60, window_sec=60)
-    async with db_lock:
-        credits, packs = await db_get_user_state(uid)
+    credits, packs = await db_get_user_state(uid)
     return {"ok": True, "price": PACK_PRICE_STARS, "credits": credits, "packs": packs}
 
 
@@ -2645,25 +2909,6 @@ async def sticker_set(
     clean_emoji = (req.emoji.strip() or "✨")[:8]
     pack_type = "emoji" if req.packType == "emoji" else "sticker"
 
-    async with db_lock:
-        is_paid_pack = await db_has_pack(uid, short_name.lower())
-        credits, packs = await db_get_user_state(uid)
-
-    if not is_paid_pack and credits <= 0:
-        try:
-            invoice_url = await create_stars_invoice_link(uid, clean_title)
-            return {
-                "ok": False,
-                "payment_required": True,
-                "price": PACK_PRICE_STARS,
-                "invoice_url": invoice_url,
-                "credits": credits,
-                "packs": packs,
-            }
-        except Exception as e:
-            print("create_stars_invoice_link error:", scrub(str(e)))
-            return {"ok": False, "error": "Не удалось выставить счёт. Попробуйте позже"}
-
     try:
         orig_json = json.loads(orig_path.read_text("utf-8"))
         edited_json = build_edited_lottie_server(orig_json, req)
@@ -2675,21 +2920,45 @@ async def sticker_set(
     if len(tgs_bytes) > MAX_TGS_BYTES:
         return {"ok": False, "error": f"Размер .tgs {(len(tgs_bytes) / 1024):.1f} КБ превышает лимит 64 КБ — сократите текст или цвета"}
 
+    repo = get_billing_repo()
+    try:
+        res = await repo.reserve_pack_credit(uid, short_name, clean_title, pack_type)
+    except Exception as e:
+        print("reserve_pack_credit error:", scrub(str(e)))
+        return {"ok": False, "error": "Временная ошибка базы данных, попробуйте позже"}
+    if res.get("conflict"):
+        return {"ok": False, "error": "Создание этого пака уже выполняется, подождите"}
+
+    if not res.get("ok"):
+        _, packs = await repo.get_user_state(uid)
+        try:
+            invoice_url = await create_stars_invoice_link(uid, clean_title)
+            return {
+                "ok": False,
+                "payment_required": True,
+                "price": PACK_PRICE_STARS,
+                "invoice_url": invoice_url,
+                "credits": int(res.get("credits") or 0),
+                "packs": packs,
+            }
+        except Exception as e:
+            print("create_stars_invoice_link error:", scrub(str(e)))
+            return {"ok": False, "error": "Не удалось выставить счёт. Попробуйте позже"}
+
     sticker_meta = {
         "sticker": "attach://sticker_file",
         "format": "animated",
         "emoji_list": [clean_emoji],
     }
 
-    if is_paid_pack:
+    if res.get("is_paid"):
         try:
             await tg(
                 "addStickerToSet",
                 data={"user_id": str(uid), "name": short_name, "sticker": json.dumps(sticker_meta)},
                 files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
             )
-            async with db_lock:
-                credits, packs = await db_get_user_state(uid)
+            credits, packs = await repo.get_user_state(uid)
             return {
                 "ok": True,
                 "created": False,
@@ -2715,8 +2984,7 @@ async def sticker_set(
                     data=data,
                     files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
                 )
-                async with db_lock:
-                    credits, packs = await db_get_user_state(uid)
+                credits, packs = await repo.get_user_state(uid)
                 return {
                     "ok": True,
                     "created": True,
@@ -2728,28 +2996,32 @@ async def sticker_set(
                 print("createNewStickerSet recreate error:", scrub(str(e2)))
                 return {"ok": False, "error": _safe_tg_pack_error(e2, is_paid_pack=True)}
 
+    reservation_id = str(res["reservation_id"])
     pack_exists = False
+    prev_count = 0
     try:
-        await tg("getStickerSet", json={"name": short_name})
+        sset = await tg("getStickerSet", json={"name": short_name})
         pack_exists = True
+        prev_count = len((sset or {}).get("stickers") or []) if isinstance(sset, dict) else 0
     except TelegramAPIError as e:
         if "STICKERSET_INVALID" not in str(e):
             print("getStickerSet error:", scrub(str(e)))
+            await repo.refund_pack_reservation(reservation_id, uid)
             return {"ok": False, "error": _safe_tg_pack_error(e)}
+    except Exception as e:
+        print("getStickerSet unexpected error:", scrub(str(e)))
+        await repo.refund_pack_reservation(reservation_id, uid)
+        return {"ok": False, "error": _safe_tg_pack_error(e)}
 
     created = False
-    if pack_exists:
-        try:
+    try:
+        if pack_exists:
             await tg(
                 "addStickerToSet",
                 data={"user_id": str(uid), "name": short_name, "sticker": json.dumps(sticker_meta)},
                 files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
             )
-        except Exception as e:
-            print("addStickerToSet error:", scrub(str(e)))
-            return {"ok": False, "error": _safe_tg_pack_error(e)}
-    else:
-        try:
+        else:
             data = {
                 "user_id": str(uid),
                 "name": short_name,
@@ -2764,13 +3036,37 @@ async def sticker_set(
                 files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
             )
             created = True
-        except Exception as e:
-            print("createNewStickerSet error:", scrub(str(e)))
+    except Exception as e:
+        print("StickerSet TG mutation error:", scrub(str(e)))
+        err_upper = str(e).upper()
+        if pack_exists and ("STICKERSET_INVALID" in err_upper or "PEER_ID_INVALID" in err_upper):
+            await repo.refund_pack_reservation(reservation_id, uid)
+            return {"ok": False, "error": "Это короткое имя уже занято — выберите другое"}
+        try:
+            sset_after = await tg("getStickerSet", json={"name": short_name})
+            after_count = len((sset_after or {}).get("stickers") or []) if isinstance(sset_after, dict) else 0
+            if (not pack_exists) or (after_count > prev_count):
+                new_credits = await repo.commit_pack_reservation(reservation_id, uid, short_name, clean_title, pack_type)
+                _, packs = await repo.get_user_state(uid)
+                return {
+                    "ok": True,
+                    "created": not pack_exists,
+                    "url": f"https://t.me/addstickers/{short_name}",
+                    "credits": new_credits,
+                    "packs": packs,
+                }
+            await repo.refund_pack_reservation(reservation_id, uid)
             return {"ok": False, "error": _safe_tg_pack_error(e)}
+        except TelegramAPIError as e_chk:
+            if "STICKERSET_INVALID" in str(e_chk).upper():
+                await repo.refund_pack_reservation(reservation_id, uid)
+                return {"ok": False, "error": _safe_tg_pack_error(e)}
+            return {"ok": False, "error": "Связь с Telegram прервалась — проверяем статус набора, попробуйте через минуту"}
+        except Exception:
+            return {"ok": False, "error": "Связь с Telegram прервалась — проверяем статус набора, попробуйте через минуту"}
 
-    async with db_lock:
-        new_credits = await db_consume_credit_and_register_pack(uid, short_name, clean_title, pack_type)
-        _, packs = await db_get_user_state(uid)
+    new_credits = await repo.commit_pack_reservation(reservation_id, uid, short_name, clean_title, pack_type)
+    _, packs = await repo.get_user_state(uid)
 
     return {
         "ok": True,
