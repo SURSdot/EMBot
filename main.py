@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -40,7 +41,7 @@ ALLOWED_USER_IDS = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").split(",")
 DEFAULT_CACHE = "/data/tg_cache" if os.path.isdir("/data") and os.access("/data", os.W_OK) else str(BASE_DIR / "cache")
 CACHE_DIR = Path(os.getenv("CACHE_DIR", DEFAULT_CACHE)).resolve()
 ITEMS_DIR = CACHE_DIR / "items"
-PREVIEWS_DIR = CACHE_DIR / "previews"
+PREVIEWS_DIR = CACHE_DIR / "previews_v2"
 INDEX_FILE = CACHE_DIR / "index.json"
 DB_FILE = CACHE_DIR / "stixy.db"
 SEED_DIR = BASE_DIR / "seed"
@@ -394,6 +395,26 @@ def _retime_keyframes(obj: object, ratio: float) -> None:
             _retime_keyframes(item, ratio)
 
 
+def _quantize_shape_data(sdata: dict) -> None:
+    verts = sdata.get("v")
+    if not isinstance(verts, list) or not verts:
+        return
+    max_abs = 0.0
+    for pt in verts:
+        if isinstance(pt, list) and len(pt) >= 2:
+            max_abs = max(max_abs, abs(float(pt[0])), abs(float(pt[1])))
+    if max_abs <= 35.0:
+        return
+    digits = 0 if max_abs > 80.0 else 1
+    for key in ("v", "i", "o"):
+        arr = sdata.get(key)
+        if isinstance(arr, list):
+            for pt in arr:
+                if isinstance(pt, list) and len(pt) >= 2:
+                    pt[0] = round(float(pt[0]), digits)
+                    pt[1] = round(float(pt[1]), digits)
+
+
 def _degrade_preview_shapes(items: object) -> None:
     if not isinstance(items, list):
         return
@@ -414,26 +435,6 @@ def _degrade_preview_shapes(items: object) -> None:
                             arr = kf.get(key)
                             if isinstance(arr, list) and arr and isinstance(arr[0], dict):
                                 _quantize_shape_data(arr[0])
-
-
-def _quantize_shape_data(sdata: dict) -> None:
-    verts = sdata.get("v")
-    if not isinstance(verts, list) or not verts:
-        return
-    max_abs = 0.0
-    for pt in verts:
-        if isinstance(pt, list) and len(pt) >= 2:
-            max_abs = max(max_abs, abs(float(pt[0])), abs(float(pt[1])))
-    if max_abs <= 35.0:
-        return
-    digits = 0 if max_abs > 80.0 else 1
-    for key in ("v", "i", "o"):
-        arr = sdata.get(key)
-        if isinstance(arr, list):
-            for pt in arr:
-                if isinstance(pt, list) and len(pt) >= 2:
-                    pt[0] = round(float(pt[0]), digits)
-                    pt[1] = round(float(pt[1]), digits)
 
 
 def make_preview_lottie(orig: dict) -> dict:
@@ -498,55 +499,6 @@ def make_preview_lottie(orig: dict) -> dict:
                 "s": {"a": 0, "k": [scale_pct, scale_pct, 100]},
             },
         }
-    )
-
-    wm_ind = max_ind + 2
-    wm_lines = [
-        {"c": False, "v": [[-80, -30], [80, 30]], "i": [[0, 0], [0, 0]], "o": [[0, 0], [0, 0]]},
-        {"c": False, "v": [[-80, 30], [80, -30]], "i": [[0, 0], [0, 0]], "o": [[0, 0], [0, 0]]},
-        {"c": False, "v": [[-56, -56], [56, 56]], "i": [[0, 0], [0, 0]], "o": [[0, 0], [0, 0]]},
-        {"c": False, "v": [[-56, 56], [56, -56]], "i": [[0, 0], [0, 0]], "o": [[0, 0], [0, 0]]},
-    ]
-    layers.insert(
-        0,
-        {
-            "ddd": 0,
-            "ind": wm_ind,
-            "ty": 4,
-            "nm": "_stixy_wm",
-            "sr": 1,
-            "ip": ip,
-            "op": op,
-            "st": 0,
-            "bm": 0,
-            "ks": {
-                "o": {"a": 0, "k": 16},
-                "r": {"a": 0, "k": 0},
-                "p": {"a": 0, "k": [prev_w / 2.0, prev_h / 2.0, 0]},
-                "a": {"a": 0, "k": [0, 0, 0]},
-                "s": {"a": 0, "k": [100, 100, 100]},
-            },
-            "shapes": [
-                {
-                    "ty": "gr",
-                    "nm": "_wm_shadow",
-                    "it": [
-                        *[{"ty": "sh", "d": 1, "ks": {"a": 0, "k": p}} for p in wm_lines],
-                        {"ty": "st", "o": {"a": 0, "k": 80}, "lc": 2, "lj": 2, "ml": 4, "w": {"a": 0, "k": 4}, "c": {"a": 0, "k": [0, 0, 0, 1]}},
-                        {"ty": "tr", "p": {"a": 0, "k": [1, 1]}, "a": {"a": 0, "k": [0, 0]}, "s": {"a": 0, "k": [100, 100]}, "r": {"a": 0, "k": 0}, "o": {"a": 0, "k": 100}},
-                    ],
-                },
-                {
-                    "ty": "gr",
-                    "nm": "_wm_strokes",
-                    "it": [
-                        *[{"ty": "sh", "d": 1, "ks": {"a": 0, "k": p}} for p in wm_lines],
-                        {"ty": "st", "o": {"a": 0, "k": 100}, "lc": 2, "lj": 2, "ml": 4, "w": {"a": 0, "k": 2.5}, "c": {"a": 0, "k": [1, 1, 1, 1]}},
-                        {"ty": "tr", "p": {"a": 0, "k": [0, 0]}, "a": {"a": 0, "k": [0, 0]}, "s": {"a": 0, "k": [100, 100]}, "r": {"a": 0, "k": 0}, "o": {"a": 0, "k": 100}},
-                    ],
-                },
-            ],
-        },
     )
     return data
 
@@ -623,7 +575,6 @@ def _apply_shape_tr(pt: list[float], tr: dict | None) -> list[float]:
     x = (pt[0] - float(a[0])) * (float(s[0]) / 100.0)
     y = (pt[1] - float(a[1])) * (float(s[1]) / 100.0)
     if r:
-        import math
         rad = math.radians(r)
         c, sn = math.cos(rad), math.sin(rad)
         x, y = x * c - y * sn, x * sn + y * c
@@ -1869,7 +1820,6 @@ async def sticker_set(
         except Exception as e:
             if "STICKERSET_INVALID" not in str(e):
                 return {"ok": False, "error": str(e)}
-            # Пак был удалён пользователем в @Stickers — пересоздаём в рамках уже оплаченного слота
             try:
                 data = {
                     "user_id": str(uid),
@@ -1896,7 +1846,6 @@ async def sticker_set(
             except Exception as e2:
                 return {"ok": False, "error": str(e2)}
 
-    # Новый пак (требуется 1 кредит; списываем ТОЛЬКО после успеха в Telegram)
     pack_exists = False
     try:
         await tg("getStickerSet", json={"name": short_name})
