@@ -4,25 +4,12 @@ const $ = (s) => document.querySelector(s);
 
 const LOTTIE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/bodymovin/5.12.2/lottie.min.js';
 const PAKO_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js';
-const JSZIP_URL = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
 const OPENTYPE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/opentype.js/1.3.4/opentype.min.js';
 
 const FONT_URLS = [
     { name: 'Roboto Bold', url: 'https://cdn.jsdelivr.net/npm/roboto-fontface-woff@0.8.0/fonts/roboto/Roboto-Bold.woff' },
     { name: 'Jost', url: 'https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/jost/Jost%5Bwght%5D.ttf' },
 ];
-
-const PALETTE = [
-    '#000000', '#FFFFFF', '#5538F8', '#FF2D55', '#FF9F0A', '#FFD60A',
-    '#32D74B', '#64D2FF', '#0A84FF', '#BF5AF2', '#8E8E93', '#A2845E'
-];
-const GRADIENT_PRESETS = [
-    ['#FFFFFF', '#636870'], ['#FF2D55', '#5538F8'], ['#FF9F0A', '#FF2D55'], ['#64D2FF', '#0A84FF'],
-    ['#FFD60A', '#FF9F0A', '#FF2D55'], ['#BF5AF2', '#FF2D55', '#FFD60A'], ['#32D74B', '#64D2FF'],
-    ['#0A84FF', '#32D74B', '#FFD60A', '#FF2D55'],
-];
-const ANGLES = [[0, '↑'], [45, '↗'], [90, '→'], [135, '↘'], [180, '↓'], [225, '↙'], [270, '←'], [315, '↖']];
-const QUICK_EMOJIS = ['✨', '🔥', '❤️', '😎', '🚀', '🎨'];
 
 const tg = window.Telegram?.WebApp || null;
 
@@ -38,28 +25,20 @@ const S = {
     playing: true,
     activeTab: 'text',
     colorMap: {},
-    overrideAll: false,
-    fill: '#FFFFFF',
-    outline: '#000000',
-    gradient: {
-        on: false, type: 'linear', angle: 180,
-        stops: [{ pos: 0, color: '#FFFFFF' }, { pos: 100, color: '#636870' }]
-    },
-    gradStop: 0,
     text: '',
-    textTarget: 'auto',
     textScale: 1,
     textColorOn: false,
     textFill: '#FFFFFF',
     textStroke: '#000000',
     textStrokeWidth: 0,
     font: null,
-    fontName: '',
-    offsetX: 0, offsetY: 0, scale: 1, rotation: 0,
+    offsetX: 0,
+    offsetY: 0,
+    scale: 1,
+    rotation: 0,
     currentAnim: null,
     editedData: null,
     lastTgsSize: null,
-    sendMode: 'sticker',
 };
 
 const scriptCache = new Map();
@@ -67,9 +46,14 @@ function loadScript(src) {
     if (!scriptCache.has(src)) {
         scriptCache.set(src, new Promise((resolve, reject) => {
             const s = document.createElement('script');
-            s.src = src; s.async = true; s.crossOrigin = 'anonymous';
+            s.src = src;
+            s.async = true;
+            s.crossOrigin = 'anonymous';
             s.onload = resolve;
-            s.onerror = () => { scriptCache.delete(src); reject(new Error('Не удалось загрузить модуль ' + src)); };
+            s.onerror = () => {
+                scriptCache.delete(src);
+                reject(new Error('Не удалось загрузить модуль ' + src));
+            };
             document.head.append(s);
         }));
     }
@@ -101,12 +85,84 @@ function initDataHeader() {
     return tg?.initData ? { 'X-Telegram-Init-Data': tg.initData } : {};
 }
 
+/* ---------------- ЦВЕТА И КОНТРАСТ ---------------- */
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
+function rgbaToHex(arr) {
+    if (!Array.isArray(arr) || arr.length < 3) return null;
+    return '#' + [0, 1, 2]
+        .map((i) => Math.round(clamp01(arr[i]) * 255).toString(16).padStart(2, '0'))
+        .join('')
+        .toUpperCase();
+}
+
+function hexToRgb01(hex) {
+    const clean = hex.replace('#', '');
+    return [
+        parseInt(clean.slice(0, 2), 16) / 255,
+        parseInt(clean.slice(2, 4), 16) / 255,
+        parseInt(clean.slice(4, 6), 16) / 255,
+    ];
+}
+
+function hexLuminance(hex) {
+    const [r, g, b] = hexToRgb01(hex);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function styleColorPill(el, hex) {
+    const cleanHex = hex.startsWith('#') ? hex : '#' + hex;
+    const lum = hexLuminance(cleanHex);
+    el.style.backgroundColor = cleanHex;
+    el.style.color = lum > 0.45 ? '#000000' : '#FFFFFF';
+    el.style.outline = lum < 0.06 ? '1px solid #FFFFFF' : 'none';
+    el.style.outlineOffset = '-1px';
+}
+
+/* ---------------- КАСТОМНЫЕ СЛАЙДЕРЫ ---------------- */
+const SLIDER_FORMAT = {
+    textScale: (v) => String(Math.round(v * 100)),
+    posX: (v) => String(Math.round(v)),
+    posY: (v) => String(Math.round(v)),
+    posScale: (v) => String(Math.round(v * 100) / 100),
+    posRot: (v) => String(Math.round(v)),
+};
+
+function updateSliderVisual(input) {
+    const wrap = input.closest('.pill-slider');
+    if (!wrap) return;
+    const fill = wrap.querySelector('.pill-slider-fill');
+    const handle = wrap.querySelector('.pill-slider-handle');
+    const min = Number(input.min);
+    const max = Number(input.max);
+    const val = Number(input.value);
+    const pct = max > min ? (val - min) / (max - min) : 0;
+
+    const fmt = SLIDER_FORMAT[input.id] || ((x) => String(x));
+    handle.textContent = fmt(val);
+
+    const trackW = wrap.clientWidth;
+    const handleW = handle.offsetWidth;
+    if (trackW > 0 && handleW > 0) {
+        const x = pct * Math.max(0, trackW - handleW);
+        handle.style.left = `${x}px`;
+        fill.style.width = `${x + handleW / 2}px`;
+    } else {
+        handle.style.left = `calc(${pct * 100}% - ${pct * 34}px)`;
+        fill.style.width = `${pct * 100}%`;
+    }
+}
+
+function refreshAllSliders() {
+    document.querySelectorAll('.pill-slider input[type="range"]').forEach(updateSliderVisual);
+}
+
 /* ---------------- КАТАЛОГ ИЗ КАНАЛА ---------------- */
 async function loadCatalog() {
     clearTimeout(S.syncPollTimer);
     if (!tg?.initData) {
         renderCatalog([]);
-        $('#catalogEmptyText').textContent = 'Откройте приложение внутри Telegram для доступа к каталогу или загрузите свой файл';
+        $('#catalogEmptyText').textContent = 'Откройте приложение внутри Telegram';
         return;
     }
     try {
@@ -114,10 +170,7 @@ async function loadCatalog() {
         const payload = await res.json();
         if (!res.ok || !payload.ok) throw new Error(payload.error || 'Не удалось загрузить каталог');
 
-        const localItems = S.catalog.filter((it) => Boolean(it.localData));
-        const serverItems = payload.items || [];
-        S.catalog = [...localItems, ...serverItems];
-
+        S.catalog = payload.items || [];
         renderCatalog(S.catalog, Boolean(payload.syncing));
 
         if (payload.syncing && S.syncPollTries < 15) {
@@ -187,11 +240,7 @@ async function renderCatalog(items, syncing = false) {
                 if (!S.tileAnims.has(id) && !tile.dataset.loading) {
                     tile.dataset.loading = '1';
                     const art = tile.querySelector('.tile-preview');
-                    const loadFn = item.localData
-                        ? Promise.resolve(item.localData)
-                        : fetchTemplateData(item);
-
-                    loadFn.then((lottieJson) => {
+                    fetchTemplateData(item).then((lottieJson) => {
                         if (!tile.isConnected) return;
                         const anim = window.lottie.loadAnimation({
                             container: art,
@@ -232,7 +281,7 @@ async function renderCatalog(items, syncing = false) {
 async function openCatalogItem(item) {
     try {
         haptic('light');
-        const data = item.localData || await fetchTemplateData(item);
+        const data = await fetchTemplateData(item);
         openEditor({ id: item.id, name: item.name, data });
     } catch (err) {
         toast(err.message, true);
@@ -256,22 +305,29 @@ function openEditor(item) {
     }
     S.activeItem = item;
     S.colorMap = {};
-    S.textTarget = 'auto';
     resetEditsToDefault(false);
 
     $('#catalogView').hidden = true;
     $('#editorView').hidden = false;
-    $('#editorFileTitle').textContent = item.name.replace(/\.(json|tgs|lottie)$/i, '');
-    $('#chatTime').textContent = new Date().toTimeString().slice(0, 5);
     tg?.BackButton?.show();
 
     ensureFont();
-    populateTargetSelect(item.data);
     renderDetectedColors();
+    requestAnimationFrame(refreshAllSliders);
     applyAndRender();
 }
 
-/* ---------------- ОТПРАВКА .TGS И СОЗДАНИЕ ПАКА ---------------- */
+/* ---------------- СОЗДАНИЕ ПАКА И GZIP ---------------- */
+async function gzipText(str) {
+    const bytes = new TextEncoder().encode(str);
+    if (typeof CompressionStream === 'function') {
+        const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+        return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    await loadScript(PAKO_URL);
+    return window.pako.gzip(bytes);
+}
+
 async function buildTgsBlob() {
     if (!S.editedData) throw new Error('Шаблон не выбран');
     const bytes = await gzipText(JSON.stringify(S.editedData));
@@ -279,48 +335,6 @@ async function buildTgsBlob() {
         bytes,
         blob: new Blob([bytes], { type: 'application/x-tgsticker' }),
     };
-}
-
-async function sendTgsToTelegram() {
-    if (!S.editedData) return;
-    if (!tg?.initData) {
-        toast('Откройте приложение через бота в Telegram', true);
-        return;
-    }
-    try {
-        const { bytes, blob } = await buildTgsBlob();
-        if (bytes.length > 65536) {
-            toast('Файл больше 64 КБ — сократите текст или число цветов', true);
-            haptic('error');
-            return;
-        }
-        const btn = $('#sendToTgBtn');
-        btn.disabled = true;
-        btn.textContent = 'Отправка…';
-
-        const form = new FormData();
-        form.append('file', blob, 'sticker.tgs');
-        form.append('mode', S.sendMode);
-        form.append('emoji', ($('#tgEmojiInput').value || '✨').trim());
-
-        const res = await fetch('/api/send-tgs', {
-            method: 'POST',
-            headers: initDataHeader(),
-            body: form,
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось отправить файл');
-
-        haptic('success');
-        closeExportSheet();
-        toast(S.sendMode === 'document' ? 'Файл .tgs отправлен в чат' : 'Стикер отправлен в чат');
-    } catch (err) {
-        haptic('error');
-        toast(err.message, true);
-    } finally {
-        $('#sendToTgBtn').disabled = false;
-        $('#sendToTgBtn').textContent = 'Отправить в чат';
-    }
 }
 
 async function addStickerToTelegramPack() {
@@ -340,6 +354,7 @@ async function addStickerToTelegramPack() {
         const { bytes, blob } = await buildTgsBlob();
         if (bytes.length > 65536) {
             toast('Файл больше 64 КБ — сократите текст или число цветов', true);
+            haptic('error');
             return;
         }
         const btn = $('#addToPackBtn');
@@ -351,7 +366,7 @@ async function addStickerToTelegramPack() {
         form.append('name', shortName);
         form.append('title', title);
         form.append('packType', S.packType);
-        form.append('emoji', ($('#tgEmojiInput').value || '✨').trim());
+        form.append('emoji', '✨');
 
         const res = await fetch('/api/sticker-set', {
             method: 'POST',
@@ -363,7 +378,7 @@ async function addStickerToTelegramPack() {
 
         const box = $('#packLinkResult');
         box.replaceChildren();
-        const label = document.createTextNode('Ссылка на набор: ');
+        const label = document.createTextNode('Готово: ');
         const link = document.createElement('a');
         link.href = data.url;
         link.target = '_blank';
@@ -373,13 +388,13 @@ async function addStickerToTelegramPack() {
         box.hidden = false;
 
         haptic('success');
-        toast(data.created ? 'Стикерпак создан' : 'Стикер добавлен в пак');
+        toast(data.created ? 'Пак создан' : 'Стикер добавлен в пак');
     } catch (err) {
         haptic('error');
         toast(err.message, true);
     } finally {
         $('#addToPackBtn').disabled = false;
-        $('#addToPackBtn').textContent = 'Сохранить в стикерпак';
+        $('#addToPackBtn').textContent = 'Сохранить в пак';
     }
 }
 
@@ -396,12 +411,9 @@ async function ensureFont() {
                     if (!res.ok) continue;
                     const buf = await res.arrayBuffer();
                     S.font = window.opentype.parse(buf);
-                    S.fontName = entry.name;
-                    $('#fontStatus').textContent = entry.name;
                     return S.font;
                 } catch { /* fallback */ }
             }
-            $('#fontStatus').textContent = 'загрузите .ttf';
             return null;
         })();
     }
@@ -480,52 +492,6 @@ function textToLottieContours(font, text, box) {
     }
     flush(false);
     return contours;
-}
-
-/* ---------------- GZIP / UNZIP ---------------- */
-async function gunzipText(uint8) {
-    if (typeof DecompressionStream === 'function') {
-        const stream = new Blob([uint8]).stream().pipeThrough(new DecompressionStream('gzip'));
-        return new Response(stream).text();
-    }
-    await loadScript(PAKO_URL);
-    return window.pako.inflate(uint8, { to: 'string' });
-}
-
-async function gzipText(str) {
-    const bytes = new TextEncoder().encode(str);
-    if (typeof CompressionStream === 'function') {
-        const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
-        return new Uint8Array(await new Response(stream).arrayBuffer());
-    }
-    await loadScript(PAKO_URL);
-    return window.pako.gzip(bytes);
-}
-
-async function parseEmojiFile(file) {
-    const buf = await file.arrayBuffer();
-    const u8 = new Uint8Array(buf);
-    if (u8[0] === 0x1f && u8[1] === 0x8b) return JSON.parse(await gunzipText(u8));
-    if (u8[0] === 0x50 && u8[1] === 0x4b) {
-        await loadScript(JSZIP_URL);
-        const zip = await window.JSZip.loadAsync(buf);
-        let targetPath = null;
-        if (zip.file('manifest.json')) {
-            try {
-                const manifest = JSON.parse(await zip.file('manifest.json').async('string'));
-                const animId = manifest.animations?.[0]?.id;
-                if (animId && zip.file(`animations/${animId}.json`)) targetPath = `animations/${animId}.json`;
-                else if (animId && zip.file(`a/${animId}.json`)) targetPath = `a/${animId}.json`;
-            } catch { /* fallback */ }
-        }
-        if (!targetPath) {
-            targetPath = Object.keys(zip.files).find((n) => n.endsWith('.json') && !n.endsWith('manifest.json'));
-        }
-        if (!targetPath) throw new Error('В архиве .lottie не найден JSON');
-        return JSON.parse(await zip.file(targetPath).async('string'));
-    }
-    try { return JSON.parse(new TextDecoder().decode(u8)); }
-    catch { throw new Error(`Файл ${file.name} не распознан как Lottie, .tgs или .lottie`); }
 }
 
 /* ---------------- ПОИСК СЛОЁВ И ГЕОМЕТРИИ ---------------- */
@@ -651,10 +617,6 @@ function findSplitEmcGroup(data) {
 
 function resolveTarget(data) {
     const candidates = listCandidateTargets(data);
-    if (S.textTarget !== 'auto') {
-        const manual = candidates.find((c) => c.key === S.textTarget);
-        if (manual) return { mode: 'single', target: manual };
-    }
     const sorted = [...candidates].sort((a, b) => b.score - a.score);
     if (sorted[0] && sorted[0].score >= 80) return { mode: 'single', target: sorted[0] };
     const split = findSplitEmcGroup(data);
@@ -672,16 +634,6 @@ function getGroupByPath(layer, path) {
         cur = node.it;
     }
     return node;
-}
-
-const clamp01 = (v) => Math.max(0, Math.min(1, v));
-function rgbaToHex(arr) {
-    if (!Array.isArray(arr) || arr.length < 3) return null;
-    return '#' + [0, 1, 2].map((i) => Math.round(clamp01(arr[i]) * 255).toString(16).padStart(2, '0')).join('').toUpperCase();
-}
-function hexToRgb01(hex) {
-    const clean = hex.replace('#', '');
-    return [parseInt(clean.slice(0, 2), 16) / 255, parseInt(clean.slice(2, 4), 16) / 255, parseInt(clean.slice(4, 6), 16) / 255];
 }
 
 function walkShapes(items, fn) {
@@ -798,27 +750,6 @@ function replaceColorProp(c, resolver) {
     }
 }
 
-function makeLottieGradient(grad, bounds) {
-    const [minX, minY, maxX, maxY] = bounds;
-    const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
-    const rx = Math.max(20, (maxX - minX) / 2), ry = Math.max(20, (maxY - minY) / 2);
-    const rad = ((grad.angle - 90) * Math.PI) / 180;
-    const dx = Math.cos(rad) * rx, dy = Math.sin(rad) * ry;
-    const sorted = [...grad.stops].sort((a, b) => a.pos - b.pos);
-    const flatStops = [];
-    for (const st of sorted) {
-        const [r, g, b] = hexToRgb01(st.color);
-        flatStops.push(r2(st.pos / 100), r2(r), r2(g), r2(b));
-    }
-    return {
-        ty: 'gf', nm: 'Gradient Fill', o: { a: 0, k: 100 }, r: 1,
-        g: { p: sorted.length, k: { a: 0, k: flatStops } },
-        s: { a: 0, k: grad.type === 'radial' ? [r2(cx), r2(cy)] : [r2(cx - dx), r2(cy - dy)] },
-        e: { a: 0, k: grad.type === 'radial' ? [r2(cx + rx), r2(cy)] : [r2(cx + dx), r2(cy + dy)] },
-        t: grad.type === 'radial' ? 2 : 1,
-    };
-}
-
 function buildEditedLottie(rawData) {
     const data = JSON.parse(JSON.stringify(rawData));
     const w = data.w || 512, h = data.h || 512;
@@ -924,37 +855,21 @@ function buildEditedLottie(rawData) {
 
     const applyToLayerShapes = (shapes) => {
         if (!Array.isArray(shapes)) return;
-        const bounds = S.gradient.on ? (shapesBoundingBox(shapes) || [0, 0, w, h]) : null;
         for (let i = 0; i < shapes.length; i++) {
             const sh = shapes[i];
             if (!sh) continue;
             if (sh.ty === 'gr') {
-                if (protectedTextNodes.has(sh) && (S.overrideAll || S.gradient.on || S.textColorOn)) continue;
+                if (protectedTextNodes.has(sh) && S.textColorOn) continue;
                 applyToLayerShapes(sh.it);
                 continue;
             }
-            if (sh.ty === 'fl') {
-                if (S.gradient.on) {
-                    const gf = makeLottieGradient(S.gradient, bounds);
-                    if (sh.o) gf.o = sh.o;
-                    shapes[i] = gf;
-                } else if (S.overrideAll) {
-                    replaceColorProp(sh.c, () => S.fill);
-                } else {
-                    replaceColorProp(sh.c, (oldHex) => S.colorMap[oldHex]);
-                }
-            } else if (sh.ty === 'st') {
-                if (S.overrideAll) replaceColorProp(sh.c, () => S.outline);
-                else replaceColorProp(sh.c, (oldHex) => S.colorMap[oldHex]);
-            } else if (sh.ty === 'gf' && S.gradient.on) {
-                const gf = makeLottieGradient(S.gradient, bounds);
-                gf.o = sh.o || gf.o;
-                shapes[i] = gf;
+            if (sh.ty === 'fl' || sh.ty === 'st') {
+                replaceColorProp(sh.c, (oldHex) => S.colorMap[oldHex]);
             }
         }
     };
     walkAllLayers(data, (layer) => {
-        if (protectedTextNodes.has(layer) && (S.overrideAll || S.gradient.on || S.textColorOn)) return;
+        if (protectedTextNodes.has(layer) && S.textColorOn) return;
         applyToLayerShapes(layer.shapes);
     });
 
@@ -998,99 +913,51 @@ async function applyAndRender() {
     box.replaceChildren();
 
     S.currentAnim = window.lottie.loadAnimation({
-        container: box, renderer: 'svg', loop: true, autoplay: S.playing,
+        container: box,
+        renderer: 'svg',
+        loop: true,
+        autoplay: S.playing,
         animationData: JSON.parse(JSON.stringify(S.editedData)),
     });
-    $('#playPauseBtn').textContent = S.playing ? 'Пауза' : 'Играть';
 
     try {
         const bytes = await gzipText(JSON.stringify(S.editedData));
         S.lastTgsSize = bytes.length;
-        renderMeta(S.editedData, bytes.length);
+        const warn = $('#sizeWarning');
+        if (bytes.length > 65536) {
+            warn.textContent = `! ${(bytes.length / 1024).toFixed(1)} / 64 КБ`;
+            warn.hidden = false;
+        } else {
+            warn.hidden = true;
+        }
     } catch {
         S.lastTgsSize = null;
-        renderMeta(S.editedData, null);
+        $('#sizeWarning').hidden = true;
     }
-}
-
-function renderMeta(data, tgsSize) {
-    const bar = $('#metaInfo');
-    bar.replaceChildren();
-    const w = data.w || 512, h = data.h || 512, fr = data.fr || 60;
-    const dur = ((data.op || 0) - (data.ip || 0)) / fr;
-    const kb = tgsSize != null ? (tgsSize / 1024).toFixed(1) : '—';
-    const sizeOk = tgsSize != null && tgsSize <= 65536;
-    const dimOk = w === 512 && h === 512;
-
-    const addPill = (text, cls = '') => {
-        const span = document.createElement('span');
-        span.className = 'meta-item' + (cls ? ' ' + cls : '');
-        span.textContent = text;
-        bar.append(span);
-    };
-
-    addPill(`${w}×${h} px`, dimOk ? 'ok' : '');
-    addPill(`${fr} fps`);
-    addPill(`${dur.toFixed(1)} с`);
-    addPill(
-        sizeOk || tgsSize == null ? `.tgs ${kb} / 64 КБ` : `! .tgs ${kb} / 64 КБ`,
-        tgsSize == null ? '' : (sizeOk ? 'ok' : 'err')
-    );
-}
-
-function populateTargetSelect(data) {
-    const sel = $('#textTargetSelect');
-    const candidates = listCandidateTargets(data).sort((a, b) => b.score - a.score);
-    const resolved = resolveTarget(data);
-
-    sel.replaceChildren();
-    const autoOpt = document.createElement('option');
-    autoOpt.value = 'auto';
-    if (resolved?.mode === 'single') {
-        autoOpt.textContent = `Авто (${resolved.target.name}${resolved.target.txt ? `: «${resolved.target.txt}»` : ''})`;
-    } else if (resolved?.mode === 'split') {
-        autoOpt.textContent = 'Авто (слои e + m + c)';
-    } else {
-        autoOpt.textContent = 'Авто (не найдено)';
-    }
-    sel.append(autoOpt);
-
-    for (const c of candidates) {
-        const opt = document.createElement('option');
-        opt.value = c.key;
-        opt.textContent = `${c.name}${c.txt ? ` [${c.txt}]` : ''} (${c.scopeLabel})`;
-        sel.append(opt);
-    }
-    sel.value = S.textTarget;
-
-    $('#textHint').textContent = resolved
-        ? 'Текст заменит выбранный слой с сохранением анимации.'
-        : 'В шаблоне не найдено текстовых слоёв или групп.';
 }
 
 function renderDetectedColors() {
     const wrap = $('#detectedColors');
     wrap.replaceChildren();
     if (!S.activeItem) return;
+
     const colors = extractColors(S.activeItem.data);
     if (!colors.length) {
         const msg = document.createElement('span');
-        msg.className = 'hint-text';
-        msg.textContent = 'Заливки и обводки не обнаружены';
+        msg.className = 'row-hint';
+        msg.textContent = 'Цвета не обнаружены';
         wrap.append(msg);
         return;
     }
+
     for (const orig of colors) {
         const cur = S.colorMap[orig] || orig;
         const chip = document.createElement('label');
-        chip.className = 'color-chip';
-
-        const dot = document.createElement('span');
-        dot.className = 'color-chip-dot';
-        dot.style.backgroundColor = cur;
+        chip.className = 'color-pill-btn';
 
         const hexSpan = document.createElement('span');
-        hexSpan.textContent = cur;
+        hexSpan.textContent = cur.replace('#', '');
+        styleColorPill(chip, cur);
 
         const picker = document.createElement('input');
         picker.type = 'color';
@@ -1098,34 +965,17 @@ function renderDetectedColors() {
         picker.addEventListener('input', (e) => {
             const val = e.target.value.toUpperCase();
             S.colorMap[orig] = val;
-            dot.style.backgroundColor = val;
-            hexSpan.textContent = val;
+            hexSpan.textContent = val.replace('#', '');
+            styleColorPill(chip, val);
             scheduleApply(40);
         });
 
-        chip.append(dot, hexSpan, picker);
+        chip.append(hexSpan, picker);
         wrap.append(chip);
     }
 }
 
-async function handleLocalFiles(fileList) {
-    let added = null;
-    for (const file of fileList) {
-        try {
-            const data = await parseEmojiFile(file);
-            const id = 'local_' + Math.random().toString(36).slice(2, 10);
-            const entry = { id, name: file.name, localData: data };
-            S.catalog.unshift(entry);
-            added = { id, name: file.name, data };
-        } catch (err) { toast(err.message, true); }
-    }
-    if (added) {
-        renderCatalog(S.catalog, false);
-        openEditor(added);
-    }
-}
-
-/* ---------------- ВКЛАДКИ И ЛИСТ ЭКСПОРТА ---------------- */
+/* ---------------- ВКЛАДКИ И ШТОРКА ---------------- */
 function switchTab(tab) {
     S.activeTab = tab;
     document.querySelectorAll('.bench-tab').forEach((b) => {
@@ -1136,13 +986,10 @@ function switchTab(tab) {
     document.querySelectorAll('.bench-panel').forEach((p) => {
         p.hidden = p.id !== `panel-${tab}`;
     });
+    requestAnimationFrame(refreshAllSliders);
 }
 
-function openExportSheet(mode) {
-    const isPack = mode === 'pack';
-    $('#sheetTitle').textContent = isPack ? 'Стикерпак в Telegram' : 'Отправить .tgs';
-    $('#sendModeBlock').hidden = isPack;
-    $('#packFieldsBlock').hidden = !isPack;
+function openExportSheet() {
     $('#packLinkResult').hidden = true;
     $('#exportSheetBackdrop').hidden = false;
 }
@@ -1151,137 +998,38 @@ function closeExportSheet() {
     $('#exportSheetBackdrop').hidden = true;
 }
 
-/* ---------------- ГРАДИЕНТ ---------------- */
-function renderGradientUI() {
-    const g = S.gradient;
-    S.gradStop = Math.min(S.gradStop, g.stops.length - 1);
-    const stop = g.stops[S.gradStop];
-    $('#gradOn').checked = g.on;
-    $('#gradControls').classList.toggle('off', !g.on);
-
-    const bar = $('#gradBar');
-    const barStops = [...g.stops].sort((a, b) => a.pos - b.pos).map((s) => `${s.color} ${s.pos}%`).join(', ');
-    bar.style.background = `linear-gradient(90deg, ${barStops})`;
-    bar.replaceChildren(...g.stops.map((s, idx) => {
-        const h = document.createElement('button');
-        h.type = 'button';
-        h.className = 'grad-handle' + (idx === S.gradStop ? ' active' : '');
-        h.style.left = `${s.pos}%`;
-        h.style.background = s.color;
-        h.dataset.idx = idx;
-        return h;
-    }));
-
-    $('#gradAdd').disabled = g.stops.length >= 6;
-    $('#gradRemove').disabled = g.stops.length <= 2;
-    $('#gradStopHex').value = stop.color;
-    $('#gradStopPos').value = stop.pos;
-    $('#gradStopPosOut').textContent = `${stop.pos}%`;
-    $('#gradPalette').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.c === stop.color));
-    $('#gradType').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.value === g.type));
-    $('#gradAngleBlock').hidden = g.type === 'radial';
-    $('#gradAngle').value = g.angle;
-    $('#gradAngleOut').textContent = `${g.angle}°`;
-    $('#angleQuick').querySelectorAll('button').forEach((b) => b.classList.toggle('active', Number(b.dataset.angle) === g.angle));
-}
-
-function setupGradient() {
-    GRADIENT_PRESETS.forEach((colors) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.style.background = `linear-gradient(90deg, ${colors.join(', ')})`;
-        btn.onclick = () => {
-            S.gradient.on = true;
-            S.gradient.stops = colors.map((c, i) => ({ color: c, pos: Math.round((i / (colors.length - 1)) * 100) }));
-            S.gradStop = 0;
-            renderGradientUI();
-            scheduleApply();
-        };
-        $('#gradPresets').append(btn);
-    });
-    PALETTE.forEach((c) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.dataset.c = c;
-        btn.style.background = c;
-        btn.onclick = () => { S.gradient.stops[S.gradStop].color = c; renderGradientUI(); scheduleApply(); };
-        $('#gradPalette').append(btn);
-    });
-    ANGLES.forEach(([deg, arrow]) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.dataset.angle = deg;
-        btn.textContent = arrow;
-        btn.onclick = () => { S.gradient.angle = deg; renderGradientUI(); scheduleApply(); };
-        $('#angleQuick').append(btn);
-    });
-    $('#gradOn').addEventListener('change', (e) => { S.gradient.on = e.target.checked; renderGradientUI(); scheduleApply(); });
-
-    let dragging = false;
-    const barPos = (e) => {
-        const rect = $('#gradBar').getBoundingClientRect();
-        return Math.round(Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100)));
-    };
-    $('#gradBar').addEventListener('pointerdown', (e) => {
-        const h = e.target.closest('.grad-handle');
-        if (h) { S.gradStop = Number(h.dataset.idx); dragging = true; h.setPointerCapture(e.pointerId); renderGradientUI(); }
-        else if (S.gradient.stops.length < 6) {
-            S.gradient.stops.push({ pos: barPos(e), color: '#FFFFFF' });
-            S.gradStop = S.gradient.stops.length - 1;
-            renderGradientUI(); scheduleApply();
-        }
-    });
-    $('#gradBar').addEventListener('pointermove', (e) => { if (dragging) { S.gradient.stops[S.gradStop].pos = barPos(e); renderGradientUI(); } });
-    const endDrag = () => { if (dragging) { dragging = false; scheduleApply(); } };
-    $('#gradBar').addEventListener('pointerup', endDrag);
-    $('#gradBar').addEventListener('pointercancel', endDrag);
-
-    $('#gradAdd').addEventListener('click', () => {
-        if (S.gradient.stops.length >= 6) return;
-        S.gradient.stops.push({ pos: 50, color: '#8E8E93' });
-        S.gradStop = S.gradient.stops.length - 1;
-        renderGradientUI(); scheduleApply();
-    });
-    $('#gradRemove').addEventListener('click', () => {
-        if (S.gradient.stops.length <= 2) return;
-        S.gradient.stops.splice(S.gradStop, 1); S.gradStop = 0;
-        renderGradientUI(); scheduleApply();
-    });
-    $('#gradStopHex').addEventListener('input', (e) => {
-        let v = e.target.value.trim().toUpperCase();
-        if (!v.startsWith('#')) v = '#' + v;
-        if (/^#[0-9A-F]{6}$/.test(v)) { S.gradient.stops[S.gradStop].color = v; renderGradientUI(); scheduleApply(); }
-    });
-    $('#gradStopPos').addEventListener('input', (e) => { S.gradient.stops[S.gradStop].pos = Number(e.target.value); renderGradientUI(); scheduleApply(); });
-    $('#gradType').addEventListener('click', (e) => {
-        const b = e.target.closest('button[data-value]');
-        if (b) { S.gradient.type = b.dataset.value; renderGradientUI(); scheduleApply(); }
-    });
-    $('#gradAngle').addEventListener('input', (e) => { S.gradient.angle = Number(e.target.value); renderGradientUI(); scheduleApply(); });
-    renderGradientUI();
-}
-
-function downloadBlob(blob, filename) {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = filename; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 function resetEditsToDefault(rerender = true) {
-    S.colorMap = {}; S.overrideAll = false; S.gradient.on = false;
-    S.text = ''; S.textScale = 1; S.textColorOn = false; S.textTarget = 'auto';
+    S.colorMap = {};
+    S.text = '';
+    S.textScale = 1;
+    S.textColorOn = false;
+    S.textFill = '#FFFFFF';
+    S.textStroke = '#000000';
+    S.textStrokeWidth = 0;
     Object.assign(S, { offsetX: 0, offsetY: 0, scale: 1, rotation: 0 });
-    $('#overrideColorsToggle').checked = false; $('#globalColorRows').hidden = true;
-    $('#textInput').value = ''; $('#textScale').value = 1; $('#textScaleOut').textContent = '100%';
-    $('#textColorOn').checked = false; $('#textColorRows').hidden = true;
-    $('#posX').value = 0; $('#posXOut').textContent = '0';
-    $('#posY').value = 0; $('#posYOut').textContent = '0';
-    $('#posScale').value = 1; $('#posScaleOut').textContent = '1.00';
-    $('#posRot').value = 0; $('#posRotOut').textContent = '0°';
-    renderGradientUI();
+
+    $('#textInput').value = '';
+    $('#textScale').value = 1;
+    $('#textColorOn').checked = false;
+    $('#textColorRows').hidden = true;
+
+    $('#textFillPicker').value = S.textFill;
+    $('#textFillLabel').textContent = S.textFill.replace('#', '');
+    styleColorPill($('#textFillBtn'), S.textFill);
+
+    $('#textStrokePicker').value = S.textStroke;
+    $('#textStrokeLabel').textContent = S.textStroke.replace('#', '');
+    styleColorPill($('#textStrokeBtn'), S.textStroke);
+    $('#textStrokeWidth').value = 0;
+
+    $('#posX').value = 0;
+    $('#posY').value = 0;
+    $('#posScale').value = 1;
+    $('#posRot').value = 0;
+
+    refreshAllSliders();
+
     if (rerender && S.activeItem) {
-        populateTargetSelect(S.activeItem.data);
         renderDetectedColors();
         applyAndRender();
     }
@@ -1292,25 +1040,15 @@ function init() {
         tg.ready();
         tg.expand();
         tg.disableVerticalSwipes?.();
-        tg.setHeaderColor?.('#000000');
-        tg.setBackgroundColor?.('#000000');
+        tg.setHeaderColor?.('#090909');
+        tg.setBackgroundColor?.('#090909');
         tg.BackButton?.onClick(() => showCatalogView());
     }
 
-    $('#catalogUploadBtn').addEventListener('click', () => $('#fileInput').click());
-    $('#catalogEmptyUploadBtn').addEventListener('click', () => $('#fileInput').click());
-    $('#fileInput').addEventListener('change', (e) => {
-        if (e.target.files?.length) handleLocalFiles(e.target.files);
-        e.target.value = '';
-    });
     $('#backToCatalogBtn').addEventListener('click', showCatalogView);
-    $('#resetAllBtn').addEventListener('click', () => resetEditsToDefault(true));
-
-    $('#chatThemeBtn').addEventListener('click', () => {
-        const bd = $('#chatBackdrop');
-        const next = bd.dataset.chat === 'light' ? 'dark' : 'light';
-        bd.dataset.chat = next;
-        $('#chatThemeBtn').textContent = next === 'light' ? 'Тёмный фон' : 'Светлый фон';
+    $('#resetAllBtn').addEventListener('click', () => {
+        haptic('light');
+        resetEditsToDefault(true);
     });
 
     $('#packType').addEventListener('click', (e) => {
@@ -1321,40 +1059,24 @@ function init() {
         $('#previewBox').classList.toggle('small', S.packType === 'emoji');
     });
 
-    $('#playPauseBtn').addEventListener('click', () => {
+    $('#chatBubble').addEventListener('click', () => {
         S.playing = !S.playing;
         if (S.currentAnim) S.playing ? S.currentAnim.play() : S.currentAnim.pause();
-        $('#playPauseBtn').textContent = S.playing ? 'Пауза' : 'Играть';
     });
 
     document.querySelectorAll('.bench-tab').forEach((tabBtn) => {
         tabBtn.addEventListener('click', () => switchTab(tabBtn.dataset.tab));
     });
 
-    $('#textInput').addEventListener('input', (e) => { S.text = e.target.value; scheduleApply(120); });
-    $('#textTargetSelect').addEventListener('change', (e) => { S.textTarget = e.target.value; scheduleApply(0); });
-    $('#textScale').addEventListener('input', (e) => {
-        S.textScale = Number(e.target.value);
-        $('#textScaleOut').textContent = `${Math.round(S.textScale * 100)}%`;
-        scheduleApply(60);
+    $('#textInput').addEventListener('input', (e) => {
+        S.text = e.target.value;
+        scheduleApply(120);
     });
 
-    $('#uploadFontBtn').addEventListener('click', () => $('#fontFileInput').click());
-    $('#fontFileInput').addEventListener('change', async (e) => {
-        const file = e.target.files?.[0];
-        e.target.value = '';
-        if (!file) return;
-        try {
-            await loadScript(OPENTYPE_URL);
-            const buf = await file.arrayBuffer();
-            S.font = window.opentype.parse(buf);
-            S.fontName = file.name;
-            $('#fontStatus').textContent = file.name;
-            toast('Шрифт загружен');
-            scheduleApply(0);
-        } catch (err) {
-            toast('Не удалось прочитать шрифт: ' + err.message, true);
-        }
+    $('#textScale').addEventListener('input', (e) => {
+        S.textScale = Number(e.target.value);
+        updateSliderVisual(e.target);
+        scheduleApply(60);
     });
 
     $('#textColorOn').addEventListener('change', (e) => {
@@ -1363,92 +1085,60 @@ function init() {
         scheduleApply();
     });
 
-    const syncColor = (pickerSel, hexSel, key) => {
-        $(pickerSel).addEventListener('input', (e) => {
-            S[key] = e.target.value.toUpperCase();
-            $(hexSel).value = S[key];
-            scheduleApply(40);
-        });
-        $(hexSel).addEventListener('input', (e) => {
-            let v = e.target.value.trim().toUpperCase();
-            if (!v.startsWith('#')) v = '#' + v;
-            if (/^#[0-9A-F]{6}$/.test(v)) { S[key] = v; $(pickerSel).value = v; scheduleApply(40); }
-        });
-    };
-    syncColor('#textFillPicker', '#textFillHex', 'textFill');
-    syncColor('#textStrokePicker', '#textStrokeHex', 'textStroke');
-    syncColor('#fillPicker', '#fillHex', 'fill');
-    syncColor('#outlinePicker', '#outlineHex', 'outline');
-    $('#textStrokeWidth').addEventListener('input', (e) => { S.textStrokeWidth = Math.max(0, Number(e.target.value) || 0); scheduleApply(60); });
-
-    $('#overrideColorsToggle').addEventListener('change', (e) => {
-        S.overrideAll = e.target.checked;
-        $('#globalColorRows').hidden = !S.overrideAll;
-        scheduleApply();
+    $('#textFillPicker').addEventListener('input', (e) => {
+        const val = e.target.value.toUpperCase();
+        S.textFill = val;
+        $('#textFillLabel').textContent = val.replace('#', '');
+        styleColorPill($('#textFillBtn'), val);
+        scheduleApply(40);
     });
 
-    const bindRange = (id, outId, key, fmt) => {
+    $('#textStrokePicker').addEventListener('input', (e) => {
+        const val = e.target.value.toUpperCase();
+        S.textStroke = val;
+        $('#textStrokeLabel').textContent = val.replace('#', '');
+        styleColorPill($('#textStrokeBtn'), val);
+        scheduleApply(40);
+    });
+
+    $('#textStrokeWidth').addEventListener('input', (e) => {
+        S.textStrokeWidth = Math.max(0, Number(e.target.value) || 0);
+        scheduleApply(60);
+    });
+
+    const bindTransformSlider = (id, key) => {
         $(id).addEventListener('input', (e) => {
             S[key] = Number(e.target.value);
-            $(outId).textContent = fmt(S[key]);
+            updateSliderVisual(e.target);
             scheduleApply(60);
         });
     };
-    bindRange('#posX', '#posXOut', 'offsetX', (v) => v);
-    bindRange('#posY', '#posYOut', 'offsetY', (v) => v);
-    bindRange('#posScale', '#posScaleOut', 'scale', (v) => v.toFixed(2));
-    bindRange('#posRot', '#posRotOut', 'rotation', (v) => `${v}°`);
+    bindTransformSlider('#posX', 'offsetX');
+    bindTransformSlider('#posY', 'offsetY');
+    bindTransformSlider('#posScale', 'scale');
+    bindTransformSlider('#posRot', 'rotation');
 
     $('#posReset').addEventListener('click', () => {
         Object.assign(S, { offsetX: 0, offsetY: 0, scale: 1, rotation: 0 });
-        $('#posX').value = 0; $('#posXOut').textContent = '0';
-        $('#posY').value = 0; $('#posYOut').textContent = '0';
-        $('#posScale').value = 1; $('#posScaleOut').textContent = '1.00';
-        $('#posRot').value = 0; $('#posRotOut').textContent = '0°';
+        $('#posX').value = 0;
+        $('#posY').value = 0;
+        $('#posScale').value = 1;
+        $('#posRot').value = 0;
+        refreshAllSliders();
         scheduleApply(0);
     });
 
-    QUICK_EMOJIS.forEach((em) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.textContent = em;
-        btn.onclick = () => { $('#tgEmojiInput').value = em; };
-        $('#emojiQuick').append(btn);
-    });
-
-    $('#openSendSheetBtn').addEventListener('click', () => openExportSheet('send'));
-    $('#openPackSheetBtn').addEventListener('click', () => openExportSheet('pack'));
+    $('#openPackSheetBtn').addEventListener('click', openExportSheet);
     $('#sheetCloseBtn').addEventListener('click', closeExportSheet);
     $('#exportSheetBackdrop').addEventListener('click', (e) => {
         if (e.target === $('#exportSheetBackdrop')) closeExportSheet();
     });
-
-    $('#tgSendMode').addEventListener('click', (e) => {
-        const b = e.target.closest('button[data-value]');
-        if (!b) return;
-        S.sendMode = b.dataset.value;
-        $('#tgSendMode').querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b));
-    });
-
-    $('#sendToTgBtn').addEventListener('click', sendTgsToTelegram);
     $('#addToPackBtn').addEventListener('click', addStickerToTelegramPack);
 
-    $('#downloadTgsBtn').addEventListener('click', async () => {
-        if (!S.editedData) return;
-        const base = (S.activeItem?.name || 'emoji').replace(/\.(json|tgs|lottie)$/i, '');
-        const bytes = await gzipText(JSON.stringify(S.editedData));
-        downloadBlob(new Blob([bytes], { type: 'application/gzip' }), `${base}-edited.tgs`);
-        toast('Файл .tgs сохранён');
-    });
-
-    $('#downloadJsonBtn').addEventListener('click', () => {
-        if (!S.editedData) return;
-        const base = (S.activeItem?.name || 'emoji').replace(/\.(json|tgs|lottie)$/i, '');
-        downloadBlob(new Blob([JSON.stringify(S.editedData, null, 2)], { type: 'application/json' }), `${base}-edited.json`);
-        toast('Файл .json сохранён');
-    });
-
-    setupGradient();
+    window.addEventListener('resize', refreshAllSliders);
+    styleColorPill($('#textFillBtn'), S.textFill);
+    styleColorPill($('#textStrokeBtn'), S.textStroke);
+    refreshAllSliders();
     loadCatalog();
 }
 

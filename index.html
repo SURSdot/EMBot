@@ -7,287 +7,212 @@
     <link rel="icon" href="/logo.svg" type="image/svg+xml">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Unbounded:wght@500;600&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Unbounded:wght@400;500;600&display=swap" rel="stylesheet">
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
     <div class="app">
-        <input type="file" id="fileInput" accept=".json,.tgs,.lottie,application/json" multiple hidden>
-
-        <!-- Экран 1: Каталог шаблонов -->
+        <!-- Экран 1: Каталог -->
         <section id="catalogView" class="catalog-view">
-            <header class="brand-header">
-                <div class="brand-row">
-                    <div class="brand-lockup">
-                        <img src="/logo.svg" alt="Stixy" class="brand-logo">
-                    </div>
-                    <button type="button" id="catalogUploadBtn" class="ghost-btn">Свой файл</button>
+            <header class="catalog-header">
+                <div class="brand-lockup">
+                    <img src="/logo.svg" alt="Stixy" class="brand-logo">
                 </div>
-                <h1 class="catalog-heading">Выберите стикер</h1>
             </header>
+
+            <div class="divider"></div>
+
+            <div class="catalog-title-row">
+                <h1 class="catalog-title">Выберите стикер</h1>
+            </div>
 
             <div id="catalogGrid" class="catalog-grid"></div>
             <div id="catalogEmpty" class="catalog-empty" hidden>
-                <p id="catalogEmptyText">В каталоге пока нет шаблонов</p>
-                <button type="button" id="catalogEmptyUploadBtn" class="solid-btn">Загрузить файл</button>
+                <p id="catalogEmptyText">Загружаем стикеры из канала…</p>
             </div>
         </section>
 
         <!-- Экран 2: Редактор -->
         <section id="editorView" class="editor-view" hidden>
-            <header class="top-bar">
-                <button type="button" id="backToCatalogBtn" class="ghost-btn">Назад</button>
-                <span id="editorFileTitle" class="editor-title"></span>
-                <button type="button" id="resetAllBtn" class="ghost-btn">Сбросить</button>
-            </header>
+            <div class="editor-main">
+                <header class="editor-header">
+                    <button type="button" id="backToCatalogBtn" class="back-btn" aria-label="Назад к каталогу">
+                        <svg viewBox="0 0 11 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                            <path d="M9.5 1.5L1.5 10L9.5 18.5" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                    </button>
+                    <button type="button" id="resetAllBtn" class="reset-pill-btn">Сброс</button>
+                </header>
 
-            <!-- Сцена превью -->
-            <div id="chatBackdrop" class="stage" data-chat="dark">
-                <div class="stage-bar">
-                    <div id="packType" class="segmented">
-                        <button type="button" data-value="emoji" class="active">Эмодзи</button>
-                        <button type="button" data-value="sticker">Стикер</button>
+                <!-- Сцена превью -->
+                <div class="preview-wrap">
+                    <div class="preview-card">
+                        <div class="preview-bar">
+                            <div id="packType" class="mode-switch">
+                                <button type="button" data-value="emoji" class="active">Эмодзи</button>
+                                <button type="button" data-value="sticker">Стикер</button>
+                            </div>
+                            <span id="sizeWarning" class="size-warning" hidden></span>
+                        </div>
+                        <div class="chat-stage">
+                            <button type="button" id="chatBubble" class="chat-bubble" aria-label="Пауза или воспроизведение">
+                                <div id="previewBox" class="preview-box small"></div>
+                            </button>
+                        </div>
                     </div>
-                    <button type="button" id="chatThemeBtn" class="ghost-btn">Светлый фон</button>
                 </div>
 
-                <div class="chat-row">
-                    <div class="chat-bubble">
-                        <div id="previewBox" class="preview-box small"></div>
-                        <span id="chatTime" class="chat-time">12:00</span>
-                    </div>
-                </div>
+                <div class="divider"></div>
 
-                <div class="stage-foot">
-                    <button type="button" id="playPauseBtn" class="ghost-btn">Пауза</button>
-                    <div id="metaInfo" class="meta-strip"></div>
-                </div>
-            </div>
-
-            <!-- Верстак -->
-            <main class="workbench">
+                <!-- Вкладки -->
                 <nav class="bench-tabs" role="tablist" aria-label="Параметры редактирования">
                     <button type="button" role="tab" class="bench-tab active" data-tab="text" aria-selected="true">Текст</button>
                     <button type="button" role="tab" class="bench-tab" data-tab="colors" aria-selected="false">Цвета</button>
                     <button type="button" role="tab" class="bench-tab" data-tab="transform" aria-selected="false">Позиция</button>
                 </nav>
 
-                <!-- Текст -->
+                <!-- Вкладка: Текст -->
                 <section id="panel-text" class="bench-panel" role="tabpanel">
-                    <div class="field-row">
-                        <label for="textInput" class="field-label">Новый текст</label>
-                        <input type="text" id="textInput" class="text-input" placeholder="оригинал шаблона">
+                    <div class="pill-input-wrap">
+                        <input type="text" id="textInput" class="pill-input" placeholder="Ваш никнейм" autocomplete="off">
                     </div>
 
-                    <div class="field-row">
-                        <label for="textTargetSelect" class="field-label">Слой замены</label>
-                        <select id="textTargetSelect" class="select-input"></select>
-                    </div>
-
-                    <div class="field-row">
-                        <span class="field-label">Шрифт</span>
-                        <div class="inline-group">
-                            <span id="fontStatus" class="hint-text">загрузка</span>
-                            <input type="file" id="fontFileInput" accept=".ttf,.otf,.woff" hidden>
-                            <button type="button" id="uploadFontBtn" class="ghost-btn">Свой .ttf</button>
+                    <div class="slider-row">
+                        <span class="row-label">Размер</span>
+                        <div class="pill-slider" data-slider="textScale">
+                            <div class="pill-slider-track">
+                                <div class="pill-slider-fill"></div>
+                            </div>
+                            <div class="pill-slider-handle">100</div>
+                            <input type="range" id="textScale" min="0.4" max="2.2" step="0.05" value="1" aria-label="Размер текста">
                         </div>
                     </div>
 
-                    <div class="field-block">
-                        <label class="slider">
-                            <span>Размер</span>
-                            <input type="range" id="textScale" min="0.4" max="2.2" step="0.05" value="1">
-                            <output id="textScaleOut">100%</output>
-                        </label>
-                    </div>
-
-                    <label class="field-row switch-row">
-                        <span class="field-label">Свой цвет текста</span>
+                    <label class="control-row switch-row">
+                        <span class="row-label">Свой цвет текста</span>
                         <input type="checkbox" id="textColorOn" class="switch">
                     </label>
 
-                    <div id="textColorRows" class="sub-group" hidden>
-                        <div class="field-row">
-                            <label for="textFillHex" class="field-label">Заливка</label>
-                            <div class="inline-group">
-                                <input type="color" id="textFillPicker" value="#FFFFFF" class="color-native">
-                                <input type="text" id="textFillHex" value="#FFFFFF" maxlength="7" class="hex-input">
-                            </div>
+                    <div id="textColorRows" class="text-color-rows" hidden>
+                        <div class="control-row">
+                            <span class="row-label">Заливка</span>
+                            <label id="textFillBtn" class="color-pill-btn">
+                                <span id="textFillLabel">FFFFFF</span>
+                                <input type="color" id="textFillPicker" value="#FFFFFF" aria-label="Цвет заливки текста">
+                            </label>
                         </div>
-                        <div class="field-row">
-                            <label for="textStrokeHex" class="field-label">Обводка и толщина</label>
-                            <div class="inline-group">
-                                <input type="color" id="textStrokePicker" value="#000000" class="color-native">
-                                <input type="text" id="textStrokeHex" value="#000000" maxlength="7" class="hex-input">
-                                <input type="number" id="textStrokeWidth" min="0" max="40" value="0" class="num-input">
+
+                        <div class="control-row">
+                            <span class="row-label">Обводка</span>
+                            <div class="stroke-settings">
+                                <label id="textStrokeBtn" class="color-pill-btn">
+                                    <span id="textStrokeLabel">000000</span>
+                                    <input type="color" id="textStrokePicker" value="#000000" aria-label="Цвет обводки текста">
+                                </label>
+                                <input type="number" id="textStrokeWidth" class="weight-input" min="0" max="40" value="0" placeholder="0" aria-label="Толщина обводки">
                             </div>
                         </div>
                     </div>
-
-                    <p id="textHint" class="panel-note"></p>
                 </section>
 
-                <!-- Цвета и градиент -->
+                <!-- Вкладка: Цвета -->
                 <section id="panel-colors" class="bench-panel" role="tabpanel" hidden>
-                    <div class="field-block">
-                        <div class="block-head">
-                            <span class="field-label">Цвета шаблона</span>
-                            <span class="hint-text">нажмите для замены</span>
+                    <div class="panel-section">
+                        <div class="panel-section-head">
+                            <span class="row-label">Цвета стикера</span>
+                            <span class="row-hint">Нажмите для замены</span>
                         </div>
                         <div id="detectedColors" class="detected-colors"></div>
                     </div>
-
-                    <label class="field-row switch-row">
-                        <span class="field-label">Перекрасить все слои</span>
-                        <input type="checkbox" id="overrideColorsToggle" class="switch">
-                    </label>
-
-                    <div id="globalColorRows" class="sub-group" hidden>
-                        <div class="field-row">
-                            <label for="fillHex" class="field-label">Заливка</label>
-                            <div class="inline-group">
-                                <input type="color" id="fillPicker" value="#FFFFFF" class="color-native">
-                                <input type="text" id="fillHex" value="#FFFFFF" maxlength="7" class="hex-input">
-                            </div>
-                        </div>
-                        <div class="field-row">
-                            <label for="outlineHex" class="field-label">Обводка</label>
-                            <div class="inline-group">
-                                <input type="color" id="outlinePicker" value="#000000" class="color-native">
-                                <input type="text" id="outlineHex" value="#000000" maxlength="7" class="hex-input">
-                            </div>
-                        </div>
-                    </div>
-
-                    <label class="field-row switch-row">
-                        <span class="field-label">Градиентная заливка</span>
-                        <input type="checkbox" id="gradOn" class="switch">
-                    </label>
-
-                    <div id="gradControls" class="grad-controls off">
-                        <div class="sub-label">Готовые градиенты</div>
-                        <div id="gradPresets" class="grad-presets"></div>
-
-                        <div class="sub-label">Точки градиента</div>
-                        <div id="gradBar" class="grad-bar"></div>
-                        <div class="inline-group">
-                            <button type="button" id="gradAdd" class="ghost-btn">Добавить точку</button>
-                            <button type="button" id="gradRemove" class="ghost-btn">Удалить точку</button>
-                        </div>
-
-                        <div class="grad-stop-editor">
-                            <div id="gradPalette" class="palette"></div>
-                            <div class="field-row compact-row">
-                                <label for="gradStopHex" class="hint-text">Цвет точки</label>
-                                <input type="text" id="gradStopHex" maxlength="7" class="hex-input" value="#FFFFFF">
-                            </div>
-                            <label class="slider">
-                                <span>Позиция</span>
-                                <input type="range" id="gradStopPos" min="0" max="100" value="0">
-                                <output id="gradStopPosOut">0%</output>
-                            </label>
-                        </div>
-
-                        <div class="field-row compact-row">
-                            <span class="field-label">Тип</span>
-                            <div id="gradType" class="segmented">
-                                <button type="button" data-value="linear" class="active">Линейный</button>
-                                <button type="button" data-value="radial">Радиальный</button>
-                            </div>
-                        </div>
-
-                        <div id="gradAngleBlock" class="angle-block">
-                            <label class="slider">
-                                <span>Угол</span>
-                                <input type="range" id="gradAngle" min="0" max="360" value="180">
-                                <output id="gradAngleOut">180°</output>
-                            </label>
-                            <div id="angleQuick" class="angle-quick"></div>
-                        </div>
-                    </div>
                 </section>
 
-                <!-- Позиция -->
+                <!-- Вкладка: Позиция -->
                 <section id="panel-transform" class="bench-panel" role="tabpanel" hidden>
-                    <div class="block-head transform-head">
-                        <span class="field-label">Положение в кадре</span>
-                        <button type="button" id="posReset" class="ghost-btn">Сбросить</button>
-                    </div>
-                    <div class="field-block slider-stack">
-                        <label class="slider">
-                            <span>Сдвиг X</span>
-                            <input type="range" id="posX" min="-200" max="200" step="1" value="0">
-                            <output id="posXOut">0</output>
-                        </label>
-                        <label class="slider">
-                            <span>Сдвиг Y</span>
-                            <input type="range" id="posY" min="-200" max="200" step="1" value="0">
-                            <output id="posYOut">0</output>
-                        </label>
-                        <label class="slider">
-                            <span>Масштаб</span>
-                            <input type="range" id="posScale" min="0.2" max="2.5" step="0.05" value="1">
-                            <output id="posScaleOut">1.00</output>
-                        </label>
-                        <label class="slider">
-                            <span>Поворот</span>
-                            <input type="range" id="posRot" min="-180" max="180" step="1" value="0">
-                            <output id="posRotOut">0°</output>
-                        </label>
+                    <div class="panel-section">
+                        <div class="panel-section-head">
+                            <span class="row-label">Положение в кадре</span>
+                            <button type="button" id="posReset" class="inline-reset-btn">Сбросить</button>
+                        </div>
+
+                        <div class="slider-row">
+                            <span class="row-label">Сдвиг X</span>
+                            <div class="pill-slider" data-slider="posX">
+                                <div class="pill-slider-track">
+                                    <div class="pill-slider-fill"></div>
+                                </div>
+                                <div class="pill-slider-handle">0</div>
+                                <input type="range" id="posX" min="-200" max="200" step="1" value="0" aria-label="Сдвиг X">
+                            </div>
+                        </div>
+
+                        <div class="slider-row">
+                            <span class="row-label">Сдвиг Y</span>
+                            <div class="pill-slider" data-slider="posY">
+                                <div class="pill-slider-track">
+                                    <div class="pill-slider-fill"></div>
+                                </div>
+                                <div class="pill-slider-handle">0</div>
+                                <input type="range" id="posY" min="-200" max="200" step="1" value="0" aria-label="Сдвиг Y">
+                            </div>
+                        </div>
+
+                        <div class="slider-row">
+                            <span class="row-label">Масштаб</span>
+                            <div class="pill-slider" data-slider="posScale">
+                                <div class="pill-slider-track">
+                                    <div class="pill-slider-fill"></div>
+                                </div>
+                                <div class="pill-slider-handle">1</div>
+                                <input type="range" id="posScale" min="0.2" max="2.5" step="0.05" value="1" aria-label="Масштаб">
+                            </div>
+                        </div>
+
+                        <div class="slider-row">
+                            <span class="row-label">Поворот</span>
+                            <div class="pill-slider" data-slider="posRot">
+                                <div class="pill-slider-track">
+                                    <div class="pill-slider-fill"></div>
+                                </div>
+                                <div class="pill-slider-handle">0</div>
+                                <input type="range" id="posRot" min="-180" max="180" step="1" value="0" aria-label="Поворот">
+                            </div>
+                        </div>
                     </div>
                 </section>
-            </main>
+            </div>
 
-            <!-- Нижний док -->
-            <div class="action-dock">
-                <button type="button" id="openSendSheetBtn" class="solid-btn">Отправить .tgs</button>
-                <button type="button" id="openPackSheetBtn" class="ghost-btn dock-secondary">В стикерпак</button>
+            <!-- Нижняя кнопка -->
+            <div class="actions-dock">
+                <button type="button" id="openPackSheetBtn" class="primary-pill-btn">Добавить в пак</button>
             </div>
         </section>
     </div>
 
-    <!-- Лист экспорта и публикации -->
+    <!-- Шторка: Добавление в пак -->
     <div id="exportSheetBackdrop" class="sheet-backdrop" hidden>
         <div id="exportSheet" class="export-sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
             <div class="sheet-head">
-                <h2 id="sheetTitle">Экспорт .tgs</h2>
-                <button type="button" id="sheetCloseBtn" class="ghost-btn">Закрыть</button>
+                <h2 id="sheetTitle" class="sheet-title">Добавление в пак</h2>
+                <button type="button" id="sheetCloseBtn" class="close-btn" aria-label="Закрыть">
+                    <svg viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                        <path d="M1 1L13 13M13 1L1 13" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round"/>
+                    </svg>
+                </button>
             </div>
 
-            <div class="field-row">
-                <label for="tgEmojiInput" class="field-label">Эмодзи</label>
-                <div class="inline-group emoji-group">
-                    <div id="emojiQuick" class="emoji-quick"></div>
-                    <input type="text" id="tgEmojiInput" class="emoji-input" value="✨" maxlength="8">
+            <div class="sheet-form">
+                <div class="pill-input-wrap">
+                    <input type="text" id="packNameInput" class="pill-input" placeholder="Короткое имя латиницей (my_pack)" autocomplete="off">
                 </div>
+                <div class="pill-input-wrap">
+                    <input type="text" id="packTitleInput" class="pill-input" placeholder="Название набора" autocomplete="off">
+                </div>
+                <div id="packLinkResult" class="pack-result" hidden></div>
             </div>
 
-            <div id="sendModeBlock">
-                <div class="field-row">
-                    <span class="field-label">Формат в чате</span>
-                    <div id="tgSendMode" class="segmented">
-                        <button type="button" data-value="sticker" class="active">Стикер</button>
-                        <button type="button" data-value="document">Файл .tgs</button>
-                    </div>
-                </div>
-                <div class="sheet-action">
-                    <button type="button" id="sendToTgBtn" class="solid-btn full-btn">Отправить в чат</button>
-                </div>
-            </div>
-
-            <div id="packFieldsBlock" hidden>
-                <div class="field-block pack-fields">
-                    <input type="text" id="packNameInput" class="box-input" placeholder="Короткое имя латиницей (my_pack)">
-                    <input type="text" id="packTitleInput" class="box-input" placeholder="Название набора">
-                    <button type="button" id="addToPackBtn" class="solid-btn full-btn">Сохранить в стикерпак</button>
-                    <div id="packLinkResult" class="pack-result" hidden></div>
-                </div>
-            </div>
-
-            <div class="sheet-local">
-                <button type="button" id="downloadTgsBtn" class="ghost-btn">Скачать .tgs</button>
-                <button type="button" id="downloadJsonBtn" class="ghost-btn">Скачать .json</button>
+            <div class="sheet-actions">
+                <button type="button" id="addToPackBtn" class="primary-pill-btn">Сохранить в пак</button>
             </div>
         </div>
     </div>
