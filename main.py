@@ -37,6 +37,8 @@ INIT_DATA_TTL_SEC = int(os.getenv("INIT_DATA_TTL_SEC", "7200"))
 PACK_PRICE_STARS = int(os.getenv("PACK_PRICE_STARS", "25"))
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+if SUPABASE_URL and not SUPABASE_URL.startswith(("http://", "https://")):
+    SUPABASE_URL = "https://" + SUPABASE_URL
 SUPABASE_KEY = (
     os.getenv("SUPABASE_SECRET_KEY")
     or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
@@ -220,6 +222,7 @@ def _sb_headers(prefer: str | None = None) -> dict[str, str]:
     h = {
         "apikey": SUPABASE_KEY,
         "Content-Type": "application/json",
+        "User-Agent": "stixy-backend/1.0",
     }
     if SUPABASE_KEY and not SUPABASE_KEY.startswith("sb_"):
         h["Authorization"] = f"Bearer {SUPABASE_KEY}"
@@ -1975,6 +1978,19 @@ async def _collect_admin_message_into_session(msg: dict, sess: dict) -> int:
     return 0
 
 
+def _pack_as_channel_document(item_uuid: str, lottie_obj: dict) -> tuple[str, bytes, str]:
+    json_bytes = json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8")
+    if len(json_bytes) <= MAX_CHANNEL_FILE_BYTES:
+        return f"{item_uuid}.json", json_bytes, "application/json"
+
+    # Если JSON > 2 МБ, упаковываем в .lottie (Telegram никогда не превращает .lottie в стикер)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps({"animations": [{"id": "anim"}]}))
+        zf.writestr("animations/anim.json", json_bytes)
+    return f"{item_uuid}.lottie", buf.getvalue(), "application/zip"
+
+
 async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: int, sess: dict, category: str) -> None:
     if not CHANNEL_ID:
         await tg("editMessageText", json={"chat_id": chat_id, "message_id": message_id, "text": "CHANNEL_ID не задан в настройках сервера."})
@@ -1998,13 +2014,7 @@ async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: in
         item_uuid = str(uuid.uuid4())
         caption = f"{item_uuid}\n{cat_label}"
         lottie_obj = entry["lottie"]
-        tgs_bytes = gzip.compress(json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8"), compresslevel=9)
-        if len(tgs_bytes) <= MAX_CHANNEL_FILE_BYTES:
-            payload_bytes = tgs_bytes
-            fname = f"{item_uuid}.tgs"
-        else:
-            payload_bytes = json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8")
-            fname = f"{item_uuid}.json"
+        fname, payload_bytes, mime = _pack_as_channel_document(item_uuid, lottie_obj)
 
         try:
             sent_msg = await tg_retry(
@@ -2014,7 +2024,7 @@ async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: in
                     "caption": caption,
                     "disable_content_type_detection": "true",
                 },
-                files={"document": (fname, payload_bytes, "application/octet-stream")},
+                files={"document": (fname, payload_bytes, mime)},
             )
             mid = int(sent_msg["message_id"])
             ignored_channel_msg_ids.add(mid)
@@ -2046,9 +2056,9 @@ async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: in
     if SUPABASE_ENABLED:
         summary += f"\nСохранено в Supabase: {saved_count}."
     else:
-        summary += "\nSupabase не настроен — сохранено только локально."
+        summary += f"\nSupabase отключён (URL={bool(SUPABASE_URL)}, KEY={bool(SUPABASE_KEY)})."
     if last_error:
-        summary += f"\nОшибка: {last_error[:200]}"
+        summary += f"\nОшибка: {last_error[:300]}"
 
     try:
         await tg(
@@ -2174,6 +2184,18 @@ async def handle_update(upd: dict) -> None:
                 )
             except Exception as e:
                 print("Payment receipt send error:", scrub(str(e)))
+        return
+
+    if user_id in ADMIN_IDS and text == "/dbtest":
+        key_kind = "sb_secret" if SUPABASE_KEY.startswith("sb_secret_") else "sb_publishable" if SUPABASE_KEY.startswith("sb_publishable_") else "jwt" if SUPABASE_KEY.startswith("eyJ") else "none"
+        info = f"SUPABASE_ENABLED={SUPABASE_ENABLED}\nURL={SUPABASE_URL or '—'}\nKEY={key_kind}"
+        if SUPABASE_ENABLED:
+            try:
+                rows = await sb_list_templates()
+                info += f"\nЗаписей в stixy_templates: {len(rows)}"
+            except Exception as e:
+                info += f"\nОшибка запроса: {scrub(str(e))[:250]}"
+        await tg("sendMessage", json={"chat_id": chat_id, "text": info})
         return
 
     if user_id in ADMIN_IDS and text == "/addstickers":
