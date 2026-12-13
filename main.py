@@ -15,7 +15,7 @@ import zipfile
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Response
@@ -34,6 +34,16 @@ SPACE_HOST = os.getenv("SPACE_HOST", "")
 WEBAPP_URL = os.getenv("WEBAPP_URL") or (f"https://{SPACE_HOST}" if SPACE_HOST else "")
 INIT_DATA_TTL_SEC = int(os.getenv("INIT_DATA_TTL_SEC", "7200"))
 PACK_PRICE_STARS = int(os.getenv("PACK_PRICE_STARS", "25"))
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = (
+    os.getenv("SUPABASE_SECRET_KEY")
+    or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    or os.getenv("SUPABASE_KEY")
+    or os.getenv("SUPABASE_ANON_KEY")
+    or ""
+).strip()
+SUPABASE_ENABLED = bool(SUPABASE_URL and SUPABASE_KEY)
 
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 ALLOWED_USER_IDS = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip().isdigit()}
@@ -71,7 +81,9 @@ resolved_channel_username: str | None = None
 catalog_lock = asyncio.Lock()
 sync_lock = asyncio.Lock()
 db_lock = asyncio.Lock()
+hydrate_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 sync_task: asyncio.Task | None = None
+hydrate_task: asyncio.Task | None = None
 last_sync_ts: float = 0.0
 ignored_channel_msg_ids: set[int] = set()
 rate_buckets: dict[str, deque[float]] = defaultdict(deque)
@@ -113,7 +125,10 @@ class StickerSetRequest(BaseModel):
 
 
 def scrub(msg: str) -> str:
-    return msg.replace(BOT_TOKEN, "[REDACTED]") if BOT_TOKEN else msg
+    out = msg.replace(BOT_TOKEN, "[REDACTED]") if BOT_TOKEN else msg
+    if SUPABASE_KEY:
+        out = out.replace(SUPABASE_KEY, "[REDACTED]")
+    return out
 
 
 def check_rate_limit(bucket_key: str, limit: int, window_sec: int = 60) -> None:
@@ -183,7 +198,63 @@ async def get_bot_username() -> str:
     return bot_username_cache
 
 
-# ---------------- БАЗА ДАННЫХ ПЛАТЕЖЕЙ (SQLITE) ----------------
+# ---------------- SUPABASE REST КЛИЕНТ ----------------
+def _sb_headers(prefer: str | None = None) -> dict[str, str]:
+    h = {
+        "apikey": SUPABASE_KEY,
+        "Content-Type": "application/json",
+    }
+    # Legacy service_role (eyJ...) передаётся и в Bearer, а новый sb_secret_... — только в apikey
+    if SUPABASE_KEY and not SUPABASE_KEY.startswith("sb_"):
+        h["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    if prefer:
+        h["Prefer"] = prefer
+    return h
+
+
+async def sb_request(method: str, path: str, *, prefer: str | None = None, json_body: object = None):
+    assert http_client is not None
+    url = f"{SUPABASE_URL}/rest/v1/{path.lstrip('/')}"
+    r = await http_client.request(method, url, headers=_sb_headers(prefer), json=json_body, timeout=15.0)
+    if r.status_code >= 400:
+        raise RuntimeError(f"Supabase {r.status_code}: {scrub(r.text[:240])}")
+    if r.status_code == 204 or not r.content:
+        return None
+    return r.json()
+
+
+async def sb_list_templates() -> list[dict]:
+    if not SUPABASE_ENABLED:
+        return []
+    rows = await sb_request("GET", "stixy_templates?select=*&order=message_id.desc.nullslast,updated_at.desc")
+    return rows if isinstance(rows, list) else []
+
+
+async def sb_get_template(item_id: str) -> dict | None:
+    if not SUPABASE_ENABLED:
+        return None
+    rows = await sb_request("GET", f"stixy_templates?id=eq.{quote(item_id, safe='')}&select=*&limit=1")
+    return rows[0] if isinstance(rows, list) and rows else None
+
+
+async def sb_upsert_template(row: dict) -> None:
+    if not SUPABASE_ENABLED:
+        return
+    await sb_request(
+        "POST",
+        "stixy_templates?on_conflict=id",
+        prefer="resolution=merge-duplicates,return=minimal",
+        json_body=row,
+    )
+
+
+async def sb_delete_template(item_id: str) -> None:
+    if not SUPABASE_ENABLED:
+        return
+    await sb_request("DELETE", f"stixy_templates?id=eq.{quote(item_id, safe='')}")
+
+
+# ---------------- БАЗА ДАННЫХ ПЛАТЕЖЕЙ (SUPABASE + SQLITE FALLBACK) ----------------
 def db_conn() -> sqlite3.Connection:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_FILE, timeout=15.0)
@@ -230,7 +301,20 @@ def init_db() -> None:
         )
 
 
-def db_get_user_state(user_id: int) -> tuple[int, list[dict]]:
+async def db_get_user_state(user_id: int) -> tuple[int, list[dict]]:
+    if SUPABASE_ENABLED:
+        u_rows = await sb_request("GET", f"stixy_users?user_id=eq.{user_id}&select=credits&limit=1")
+        credits = int(u_rows[0]["credits"]) if u_rows else 0
+        p_rows = await sb_request(
+            "GET",
+            f"stixy_user_packs?user_id=eq.{user_id}&select=short_name,title,pack_type&order=created_at.desc",
+        )
+        packs = [
+            {"shortName": r["short_name"], "title": r["title"], "packType": r["pack_type"]}
+            for r in (p_rows or [])
+        ]
+        return credits, packs
+
     with db_conn() as conn:
         row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
         credits = int(row["credits"]) if row else 0
@@ -245,7 +329,14 @@ def db_get_user_state(user_id: int) -> tuple[int, list[dict]]:
         return credits, packs
 
 
-def db_has_pack(user_id: int, short_name_lower: str) -> bool:
+async def db_has_pack(user_id: int, short_name_lower: str) -> bool:
+    if SUPABASE_ENABLED:
+        rows = await sb_request(
+            "GET",
+            f"stixy_user_packs?user_id=eq.{user_id}&select=short_name",
+        )
+        return any((r.get("short_name") or "").lower() == short_name_lower for r in (rows or []))
+
     with db_conn() as conn:
         row = conn.execute(
             "SELECT 1 FROM user_packs WHERE user_id = ? AND lower(short_name) = ?",
@@ -254,8 +345,23 @@ def db_has_pack(user_id: int, short_name_lower: str) -> bool:
         return row is not None
 
 
-def db_create_invoice(payload: str, user_id: int, amount: int) -> None:
+async def db_create_invoice(payload: str, user_id: int, amount: int) -> None:
     now = int(time.time())
+    if SUPABASE_ENABLED:
+        await sb_request(
+            "POST",
+            "stixy_invoices",
+            prefer="return=minimal",
+            json_body={
+                "payload": payload,
+                "user_id": user_id,
+                "amount": amount,
+                "status": "pending",
+                "created_at": now,
+            },
+        )
+        return
+
     with db_conn() as conn:
         conn.execute(
             "INSERT INTO invoices (payload, user_id, amount, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
@@ -263,9 +369,19 @@ def db_create_invoice(payload: str, user_id: int, amount: int) -> None:
         )
 
 
-def db_check_pre_checkout(payload: str, user_id: int, currency: str, total_amount: int) -> bool:
+async def db_check_pre_checkout(payload: str, user_id: int, currency: str, total_amount: int) -> bool:
     if currency != "XTR":
         return False
+    if SUPABASE_ENABLED:
+        rows = await sb_request(
+            "GET",
+            f"stixy_invoices?payload=eq.{quote(payload, safe='')}&select=user_id,amount,status&limit=1",
+        )
+        if not rows:
+            return False
+        row = rows[0]
+        return int(row["user_id"]) == user_id and int(row["amount"]) == total_amount and row["status"] == "pending"
+
     with db_conn() as conn:
         row = conn.execute(
             "SELECT user_id, amount, status FROM invoices WHERE payload = ?",
@@ -276,10 +392,32 @@ def db_check_pre_checkout(payload: str, user_id: int, currency: str, total_amoun
         return int(row["user_id"]) == user_id and int(row["amount"]) == total_amount and row["status"] == "pending"
 
 
-def db_mark_invoice_paid(payload: str, user_id: int, currency: str, total_amount: int, charge_id: str) -> bool:
+async def db_mark_invoice_paid(payload: str, user_id: int, currency: str, total_amount: int, charge_id: str) -> bool:
     if currency != "XTR" or not charge_id:
         return False
     now = int(time.time())
+    if SUPABASE_ENABLED:
+        dup = await sb_request("GET", f"stixy_invoices?charge_id=eq.{quote(charge_id, safe='')}&select=payload&limit=1")
+        if dup:
+            return False
+        updated = await sb_request(
+            "PATCH",
+            f"stixy_invoices?payload=eq.{quote(payload, safe='')}&user_id=eq.{user_id}&amount=eq.{total_amount}&status=eq.pending",
+            prefer="return=representation",
+            json_body={"status": "paid", "charge_id": charge_id, "paid_at": now},
+        )
+        if not updated:
+            return False
+        u_rows = await sb_request("GET", f"stixy_users?user_id=eq.{user_id}&select=credits&limit=1")
+        cur = int(u_rows[0]["credits"]) if u_rows else 0
+        await sb_request(
+            "POST",
+            "stixy_users?on_conflict=user_id",
+            prefer="resolution=merge-duplicates,return=minimal",
+            json_body={"user_id": user_id, "credits": cur + 1, "updated_at": now},
+        )
+        return True
+
     with db_conn() as conn:
         dup = conn.execute("SELECT 1 FROM invoices WHERE charge_id = ?", (charge_id,)).fetchone()
         if dup:
@@ -304,8 +442,20 @@ def db_mark_invoice_paid(payload: str, user_id: int, currency: str, total_amount
         return True
 
 
-def db_grant_credits(user_id: int, count: int) -> int:
+async def db_grant_credits(user_id: int, count: int) -> int:
     now = int(time.time())
+    if SUPABASE_ENABLED:
+        u_rows = await sb_request("GET", f"stixy_users?user_id=eq.{user_id}&select=credits&limit=1")
+        cur = int(u_rows[0]["credits"]) if u_rows else 0
+        new_bal = max(0, cur + count)
+        await sb_request(
+            "POST",
+            "stixy_users?on_conflict=user_id",
+            prefer="resolution=merge-duplicates,return=minimal",
+            json_body={"user_id": user_id, "credits": new_bal, "updated_at": now},
+        )
+        return new_bal
+
     with db_conn() as conn:
         conn.execute(
             """
@@ -318,8 +468,35 @@ def db_grant_credits(user_id: int, count: int) -> int:
         return int(row["credits"]) if row else 0
 
 
-def db_consume_credit_and_register_pack(user_id: int, short_name: str, title: str, pack_type: str) -> int:
+async def db_consume_credit_and_register_pack(user_id: int, short_name: str, title: str, pack_type: str) -> int:
     now = int(time.time())
+    if SUPABASE_ENABLED:
+        u_rows = await sb_request("GET", f"stixy_users?user_id=eq.{user_id}&select=credits&limit=1")
+        credits = int(u_rows[0]["credits"]) if u_rows else 0
+        if credits <= 0:
+            raise RuntimeError("Недостаточно оплаченных паков")
+        res = await sb_request(
+            "PATCH",
+            f"stixy_users?user_id=eq.{user_id}&credits=gt.0",
+            prefer="return=representation",
+            json_body={"credits": credits - 1, "updated_at": now},
+        )
+        if not res:
+            raise RuntimeError("Недостаточно оплаченных паков")
+        await sb_request(
+            "POST",
+            "stixy_user_packs?on_conflict=user_id,short_name",
+            prefer="resolution=merge-duplicates,return=minimal",
+            json_body={
+                "user_id": user_id,
+                "short_name": short_name,
+                "title": title[:64],
+                "pack_type": pack_type,
+                "created_at": now,
+            },
+        )
+        return int(res[0]["credits"])
+
     with db_conn() as conn:
         row = conn.execute("SELECT credits FROM users WHERE user_id = ?", (user_id,)).fetchone()
         credits = int(row["credits"]) if row else 0
@@ -342,7 +519,7 @@ def db_consume_credit_and_register_pack(user_id: int, short_name: str, title: st
 async def create_stars_invoice_link(user_id: int, pack_title: str) -> str:
     payload = f"stixy:{user_id}:{uuid.uuid4().hex[:16]}"
     async with db_lock:
-        db_create_invoice(payload, user_id, PACK_PRICE_STARS)
+        await db_create_invoice(payload, user_id, PACK_PRICE_STARS)
     clean_title = (pack_title or "Мой стикерпак").strip()[:32]
     url = await tg(
         "createInvoiceLink",
@@ -1065,7 +1242,7 @@ def build_edited_lottie_server(raw_data: dict, req: StickerSetRequest) -> dict:
     return data
 
 
-# ---------------- КАНАЛ И КЭШ ШАБЛОНОВ ----------------
+# ---------------- КАНАЛ, FILE_ID И КЭШ ШАБЛОНОВ ----------------
 async def resolve_channel() -> dict | None:
     global resolved_channel_id, resolved_channel_username
     if not CHANNEL_ID:
@@ -1202,9 +1379,7 @@ def item_sort_key(item: dict) -> tuple[int, int]:
     return (0, int(item.get("updatedAt") or 0))
 
 
-async def save_template_to_cache(item_id: str, name: str, lottie_obj: dict) -> None:
-    if not ITEM_ID_RE.match(item_id):
-        return
+async def write_local_template_files(item_id: str, name: str, lottie_obj: dict) -> None:
     preview_obj = make_preview_lottie(lottie_obj)
     async with catalog_lock:
         ITEMS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1235,20 +1410,140 @@ async def save_template_to_cache(item_id: str, name: str, lottie_obj: dict) -> N
         write_index_atomic(items)
 
 
+async def save_template_to_cache(
+    item_id: str,
+    name: str,
+    lottie_obj: dict,
+    *,
+    file_id: str | None = None,
+    file_unique_id: str | None = None,
+    kind: str = "document",
+    message_id: int | None = None,
+) -> None:
+    if not ITEM_ID_RE.match(item_id):
+        return
+    await write_local_template_files(item_id, name, lottie_obj)
+    if file_id and SUPABASE_ENABLED:
+        await sb_upsert_template({
+            "id": item_id,
+            "file_id": file_id,
+            "file_unique_id": file_unique_id,
+            "kind": kind,
+            "name": name[:80],
+            "message_id": message_id,
+            "w": int(lottie_obj.get("w") or 512),
+            "h": int(lottie_obj.get("h") or 512),
+            "updated_at": int(time.time()),
+        })
+
+
 async def remove_template_from_cache(item_id: str) -> bool:
     if not ITEM_ID_RE.match(item_id):
         return False
+    removed = False
     async with catalog_lock:
         items = read_index()
         new_items = [x for x in items if x.get("id") != item_id]
-        if len(new_items) == len(items):
-            return False
-        write_index_atomic(new_items)
+        if len(new_items) != len(items):
+            write_index_atomic(new_items)
+            removed = True
         for folder in (ITEMS_DIR, PREVIEWS_DIR):
             p = (folder / f"{item_id}.json").resolve()
             if p.parent == folder.resolve() and p.exists():
                 p.unlink()
-        return True
+    if SUPABASE_ENABLED:
+        try:
+            await sb_delete_template(item_id)
+            removed = True
+        except Exception as e:
+            print("Supabase delete template error:", scrub(str(e)))
+    return removed
+
+
+async def ensure_template_cached(item_id: str, row_hint: dict | None = None) -> Path | None:
+    if not ITEM_ID_RE.match(item_id):
+        return None
+    item_path = (ITEMS_DIR / f"{item_id}.json").resolve()
+    prev_path = (PREVIEWS_DIR / f"{item_id}.json").resolve()
+    if item_path.is_file() and prev_path.is_file():
+        return item_path
+
+    async with hydrate_locks[item_id]:
+        if item_path.is_file() and prev_path.is_file():
+            return item_path
+
+        if item_path.is_file() and not prev_path.is_file():
+            PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
+            orig_data = json.loads(item_path.read_text("utf-8"))
+            prev_data = make_preview_lottie(orig_data)
+            tmp_prev = prev_path.with_suffix(".tmp")
+            tmp_prev.write_text(json.dumps(prev_data, separators=(",", ":")), "utf-8")
+            os.replace(tmp_prev, prev_path)
+            return item_path
+
+        if not SUPABASE_ENABLED:
+            return None
+
+        row = row_hint or await sb_get_template(item_id)
+        if not row or not row.get("file_id"):
+            return None
+
+        file_info = await tg_retry("getFile", json={"file_id": row["file_id"]})
+        raw = await download_tg_file(file_info["file_path"])
+        lottie_obj = unpack_to_lottie_json(raw, row.get("name") or f"{item_id}.tgs")
+        await write_local_template_files(item_id, row.get("name") or item_id, lottie_obj)
+        return item_path if item_path.is_file() else None
+
+
+async def hydrate_missing_files_from_supabase(rows: list[dict]) -> None:
+    sem = asyncio.Semaphore(4)
+
+    async def worker(row: dict) -> None:
+        async with sem:
+            try:
+                await ensure_template_cached(row["id"], row_hint=row)
+            except Exception as e:
+                print(f"Hydrate skip {row.get('id')}:", scrub(str(e)))
+
+    await asyncio.gather(*(worker(r) for r in rows), return_exceptions=True)
+
+
+async def restore_catalog_from_supabase() -> list[dict]:
+    global hydrate_task
+    if not SUPABASE_ENABLED:
+        return read_index()
+    try:
+        rows = await sb_list_templates()
+    except Exception as e:
+        print("Supabase list templates error:", scrub(str(e)))
+        return read_index()
+
+    if not rows:
+        return read_index()
+
+    items = [
+        {
+            "id": r["id"],
+            "name": (r.get("name") or r["id"])[:80],
+            "w": r.get("w") or 512,
+            "h": r.get("h") or 512,
+            "updatedAt": r.get("updated_at") or int(time.time()),
+        }
+        for r in rows
+        if ITEM_ID_RE.match(str(r.get("id") or ""))
+    ]
+    items.sort(key=item_sort_key, reverse=True)
+    async with catalog_lock:
+        write_index_atomic(items)
+
+    missing = [
+        r for r in rows
+        if ITEM_ID_RE.match(str(r.get("id") or ""))
+        and not ((ITEMS_DIR / f"{r['id']}.json").is_file() and (PREVIEWS_DIR / f"{r['id']}.json").is_file())
+    ]
+    if missing and (not hydrate_task or hydrate_task.done()):
+        hydrate_task = asyncio.create_task(hydrate_missing_files_from_supabase(missing))
+    return items
 
 
 def seed_initial_cache() -> None:
@@ -1277,6 +1572,8 @@ async def ingest_message(msg: dict, item_id: str) -> str | None:
     if caption.lower() == "#delete":
         return None
 
+    msg_id = int(msg["message_id"]) if str(msg.get("message_id", "")).isdigit() else None
+
     doc = msg.get("document")
     if doc:
         fname = (doc.get("file_name") or "").strip()
@@ -1291,7 +1588,15 @@ async def ingest_message(msg: dict, item_id: str) -> str | None:
         raw = await download_tg_file(file_info["file_path"])
         lottie_obj = unpack_to_lottie_json(raw, fname or f"{item_id}.tgs")
         title = caption or fname or f"Стикер {item_id}"
-        await save_template_to_cache(item_id, title, lottie_obj)
+        await save_template_to_cache(
+            item_id,
+            title,
+            lottie_obj,
+            file_id=doc["file_id"],
+            file_unique_id=doc.get("file_unique_id"),
+            kind="document",
+            message_id=msg_id,
+        )
         return item_id
 
     sticker = msg.get("sticker")
@@ -1303,7 +1608,15 @@ async def ingest_message(msg: dict, item_id: str) -> str | None:
         fname = f"{sticker.get('set_name') or 'sticker'}_{item_id}.tgs"
         lottie_obj = unpack_to_lottie_json(raw, fname)
         title = caption or (sticker.get("emoji") or "") or fname
-        await save_template_to_cache(item_id, title, lottie_obj)
+        await save_template_to_cache(
+            item_id,
+            title,
+            lottie_obj,
+            file_id=sticker["file_id"],
+            file_unique_id=sticker.get("file_unique_id"),
+            kind="sticker",
+            message_id=msg_id,
+        )
         return item_id
 
     return None
@@ -1340,9 +1653,20 @@ async def sync_channel_history(force: bool = False) -> int:
             return len(read_index())
         last_sync_ts = now
 
+        if SUPABASE_ENABLED and not force:
+            restored = await restore_catalog_from_supabase()
+            if restored:
+                return len(restored)
+
         chat = await resolve_channel()
         channel_ref = resolved_channel_id or CHANNEL_ID
         existing_ids = {x.get("id") for x in read_index()}
+        if SUPABASE_ENABLED:
+            try:
+                sb_rows = await sb_list_templates()
+                existing_ids.update(r["id"] for r in sb_rows if r.get("id"))
+            except Exception:
+                pass
         added = 0
 
         if chat and chat.get("pinned_message"):
@@ -1456,7 +1780,7 @@ async def handle_update(upd: dict) -> None:
         currency = pre.get("currency", "")
         total = int(pre.get("total_amount") or 0)
         async with db_lock:
-            ok = db_check_pre_checkout(payload, uid, currency, total)
+            ok = await db_check_pre_checkout(payload, uid, currency, total)
         try:
             if ok:
                 await tg("answerPreCheckoutQuery", json={"pre_checkout_query_id": qid, "ok": True})
@@ -1504,7 +1828,7 @@ async def handle_update(upd: dict) -> None:
         currency = sp.get("currency", "")
         total = int(sp.get("total_amount") or 0)
         async with db_lock:
-            credited = db_mark_invoice_paid(payload, user_id, currency, total, charge_id)
+            credited = await db_mark_invoice_paid(payload, user_id, currency, total, charge_id)
         if credited:
             try:
                 await tg(
@@ -1533,12 +1857,17 @@ async def handle_update(upd: dict) -> None:
         await tg("sendMessage", json={"chat_id": chat_id, "text": f"Готово. Новых: {added}, всего: {len(read_index())}"})
         return
 
+    if user_id in ADMIN_IDS and text == "/reload":
+        restored = await restore_catalog_from_supabase()
+        await tg("sendMessage", json={"chat_id": chat_id, "text": f"Обновлено из Supabase: {len(restored)} шаблонов"})
+        return
+
     if user_id in ADMIN_IDS and text.startswith("/grant"):
         parts = text.split()
         target_uid = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else user_id
         amount = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else 1
         async with db_lock:
-            new_bal = db_grant_credits(target_uid, amount)
+            new_bal = await db_grant_credits(target_uid, amount)
         await tg("sendMessage", json={"chat_id": chat_id, "text": f"Пользователю {target_uid} начислено: {amount}. Баланс паков: {new_bal}"})
         return
 
@@ -1583,7 +1912,8 @@ async def polling_loop() -> None:
                     }
                 },
             )
-        if CHANNEL_ID and not read_index():
+        restored = await restore_catalog_from_supabase()
+        if not restored and CHANNEL_ID and not read_index():
             start_background_sync(force=False)
     except Exception as e:
         print("Bot init warning:", scrub(str(e)))
@@ -1619,9 +1949,10 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
-        if sync_task and not sync_task.done():
-            sync_task.cancel()
-            await asyncio.gather(sync_task, return_exceptions=True)
+        for bg in (sync_task, hydrate_task):
+            if bg and not bg.done():
+                bg.cancel()
+                await asyncio.gather(bg, return_exceptions=True)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await http_client.aclose()
@@ -1682,7 +2013,7 @@ async def get_billing(x_telegram_init_data: str | None = Header(default=None)):
     uid = int(user["id"])
     check_rate_limit(f"bill:{uid}", limit=60, window_sec=60)
     async with db_lock:
-        credits, packs = db_get_user_state(uid)
+        credits, packs = await db_get_user_state(uid)
     return {"ok": True, "price": PACK_PRICE_STARS, "credits": credits, "packs": packs}
 
 
@@ -1692,6 +2023,9 @@ async def get_catalog(x_telegram_init_data: str | None = Header(default=None)):
     check_rate_limit(f"cat:{user['id']}", limit=40, window_sec=60)
 
     items = read_index()
+    if not items and SUPABASE_ENABLED:
+        items = await restore_catalog_from_supabase()
+
     cache_missing = not INDEX_FILE.exists() or not items
     if cache_missing and CHANNEL_ID:
         already_running = bool(sync_task and not sync_task.done())
@@ -1717,21 +2051,15 @@ async def get_catalog_item_preview(item_id: str, x_telegram_init_data: str | Non
     if not ITEM_ID_RE.match(item_id):
         raise HTTPException(400, "Некорректный идентификатор шаблона")
 
-    orig_path = (ITEMS_DIR / f"{item_id}.json").resolve()
-    if orig_path.parent != ITEMS_DIR.resolve() or not orig_path.is_file():
-        raise HTTPException(404, "Шаблон не найден в кэше")
-
     prev_path = (PREVIEWS_DIR / f"{item_id}.json").resolve()
     if prev_path.parent != PREVIEWS_DIR.resolve():
         raise HTTPException(400, "Некорректный путь")
 
     if not prev_path.is_file():
-        PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
-        orig_data = json.loads(orig_path.read_text("utf-8"))
-        prev_data = make_preview_lottie(orig_data)
-        tmp_prev = prev_path.with_suffix(".tmp")
-        tmp_prev.write_text(json.dumps(prev_data, separators=(",", ":")), "utf-8")
-        os.replace(tmp_prev, prev_path)
+        await ensure_template_cached(item_id)
+
+    if not prev_path.is_file():
+        raise HTTPException(404, "Шаблон не найден")
 
     return FileResponse(
         prev_path,
@@ -1751,8 +2079,8 @@ async def sticker_set(
 
     if not ITEM_ID_RE.match(req.itemId):
         return {"ok": False, "error": "Некорректный шаблон"}
-    orig_path = (ITEMS_DIR / f"{req.itemId}.json").resolve()
-    if orig_path.parent != ITEMS_DIR.resolve() or not orig_path.is_file():
+    orig_path = await ensure_template_cached(req.itemId)
+    if not orig_path or not orig_path.is_file():
         return {"ok": False, "error": "Шаблон не найден на сервере"}
 
     raw_name = "".join(c for c in req.packName.strip() if c.isalnum() or c == "_")[:40]
@@ -1767,8 +2095,8 @@ async def sticker_set(
     pack_type = "emoji" if req.packType == "emoji" else "sticker"
 
     async with db_lock:
-        is_paid_pack = db_has_pack(uid, short_name.lower())
-        credits, packs = db_get_user_state(uid)
+        is_paid_pack = await db_has_pack(uid, short_name.lower())
+        credits, packs = await db_get_user_state(uid)
 
     if not is_paid_pack and credits <= 0:
         try:
@@ -1809,7 +2137,7 @@ async def sticker_set(
                 files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
             )
             async with db_lock:
-                credits, packs = db_get_user_state(uid)
+                credits, packs = await db_get_user_state(uid)
             return {
                 "ok": True,
                 "created": False,
@@ -1835,7 +2163,7 @@ async def sticker_set(
                     files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
                 )
                 async with db_lock:
-                    credits, packs = db_get_user_state(uid)
+                    credits, packs = await db_get_user_state(uid)
                 return {
                     "ok": True,
                     "created": True,
@@ -1886,8 +2214,8 @@ async def sticker_set(
             return {"ok": False, "error": str(e)}
 
     async with db_lock:
-        new_credits = db_consume_credit_and_register_pack(uid, short_name, clean_title, pack_type)
-        _, packs = db_get_user_state(uid)
+        new_credits = await db_consume_credit_and_register_pack(uid, short_name, clean_title, pack_type)
+        _, packs = await db_get_user_state(uid)
 
     return {
         "ok": True,
