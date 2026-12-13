@@ -17,7 +17,7 @@
         <section id="catalogView" class="catalog-view">
             <header class="catalog-header">
                 <div class="brand-lockup">
-                    <img src="/logo.svg" alt="Stixy" class="brand-logo">
+                    <img src="/logo.svg" alt="Stixy" class="brand-logo" draggable="false">
                 </div>
             </header>
 
@@ -58,6 +58,7 @@
                         <div class="chat-stage">
                             <button type="button" id="chatBubble" class="chat-bubble" aria-label="Пауза или воспроизведение">
                                 <div id="previewBox" class="preview-box small"></div>
+                                <span class="preview-watermark" aria-hidden="true"></span>
                             </button>
                         </div>
                     </div>
@@ -202,12 +203,19 @@
             </div>
 
             <div class="sheet-form">
+                <div id="savedPacksRow" class="saved-packs-row" hidden>
+                    <span class="saved-packs-label">Ваши паки</span>
+                    <div id="savedPacksChips" class="saved-packs-chips"></div>
+                </div>
+
                 <div class="pill-input-wrap">
                     <input type="text" id="packNameInput" class="pill-input" placeholder="Короткое имя латиницей (my_pack)" autocomplete="off">
                 </div>
                 <div class="pill-input-wrap">
                     <input type="text" id="packTitleInput" class="pill-input" placeholder="Название набора" autocomplete="off">
                 </div>
+
+                <p id="billingHint" class="billing-hint">1 пак любого размера — 25 ⭐, пополнение пака бесплатно</p>
                 <div id="packLinkResult" class="pack-result" hidden></div>
             </div>
 

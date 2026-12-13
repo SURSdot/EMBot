@@ -3,7 +3,6 @@
 const $ = (s) => document.querySelector(s);
 
 const LOTTIE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/bodymovin/5.12.2/lottie.min.js';
-const PAKO_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js';
 const OPENTYPE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/opentype.js/1.3.4/opentype.min.js';
 
 const FONT_URLS = [
@@ -37,8 +36,10 @@ const S = {
     scale: 1,
     rotation: 0,
     currentAnim: null,
-    editedData: null,
-    lastTgsSize: null,
+    billingPrice: 25,
+    billingCredits: 0,
+    userPacks: [],
+    botUsername: '',
 };
 
 const scriptCache = new Map();
@@ -157,6 +158,79 @@ function refreshAllSliders() {
     document.querySelectorAll('.pill-slider input[type="range"]').forEach(updateSliderVisual);
 }
 
+/* ---------------- БИЛЛИНГ ЗВЁЗДАМИ ---------------- */
+async function loadBillingState() {
+    if (!tg?.initData) return;
+    try {
+        const res = await fetch('/api/billing', { headers: initDataHeader() });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+            S.billingPrice = Number(data.price || 25);
+            S.billingCredits = Number(data.credits || 0);
+            S.userPacks = Array.isArray(data.packs) ? data.packs : [];
+            renderBillingUI();
+        }
+    } catch { /* ignore */ }
+}
+
+function isOwnedPackInput(rawName) {
+    const clean = (rawName || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    if (!clean) return null;
+    return S.userPacks.find((p) => {
+        const sn = (p.shortName || '').toLowerCase();
+        return sn === clean || sn.startsWith(clean + '_by_');
+    }) || null;
+}
+
+function renderBillingUI() {
+    const row = $('#savedPacksRow');
+    const chips = $('#savedPacksChips');
+    chips.replaceChildren();
+
+    const curInput = $('#packNameInput').value.trim();
+    const matchedPack = isOwnedPackInput(curInput);
+
+    if (S.userPacks.length) {
+        row.hidden = false;
+        for (const pack of S.userPacks) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'saved-pack-chip' + (matchedPack?.shortName === pack.shortName ? ' active' : '');
+            btn.textContent = pack.title || pack.shortName;
+            btn.addEventListener('click', () => {
+                $('#packNameInput').value = pack.shortName;
+                if (pack.title) $('#packTitleInput').value = pack.title;
+                if (pack.packType === 'emoji' || pack.packType === 'sticker') {
+                    S.packType = pack.packType;
+                    $('#packType').querySelectorAll('button').forEach((x) => {
+                        x.classList.toggle('active', x.dataset.value === S.packType);
+                    });
+                    $('#previewBox').classList.toggle('small', S.packType === 'emoji');
+                }
+                renderBillingUI();
+            });
+            chips.append(btn);
+        }
+    } else {
+        row.hidden = true;
+    }
+
+    const hint = $('#billingHint');
+    const btn = $('#addToPackBtn');
+    if (btn.dataset.busy === '1') return;
+
+    if (matchedPack) {
+        hint.textContent = `Пак «${matchedPack.title || matchedPack.shortName}» уже оплачен — добавление бесплатно`;
+        btn.textContent = 'Добавить в пак бесплатно';
+    } else if (S.billingCredits > 0) {
+        hint.textContent = `Оплачено новых паков: ${S.billingCredits}. Пополнение созданного пака всегда бесплатно.`;
+        btn.textContent = 'Создать пак и добавить';
+    } else {
+        hint.textContent = `1 новый пак любого размера — ${S.billingPrice} ⭐. Добавление следующих стикеров в него бесплатно.`;
+        btn.textContent = `Оплатить ${S.billingPrice} ⭐ и создать пак`;
+    }
+}
+
 /* ---------------- КАТАЛОГ ИЗ КАНАЛА ---------------- */
 async function loadCatalog() {
     clearTimeout(S.syncPollTimer);
@@ -244,9 +318,10 @@ async function renderCatalog(items, syncing = false) {
                         if (!tile.isConnected) return;
                         const anim = window.lottie.loadAnimation({
                             container: art,
-                            renderer: 'svg',
+                            renderer: 'canvas',
                             loop: true,
                             autoplay: true,
+                            rendererSettings: { dpr: Math.min(window.devicePixelRatio || 1, 1.75) },
                             animationData: JSON.parse(JSON.stringify(lottieJson)),
                         });
                         S.tileAnims.set(id, anim);
@@ -317,64 +392,105 @@ function openEditor(item) {
     applyAndRender();
 }
 
-/* ---------------- СОЗДАНИЕ ПАКА И GZIP ---------------- */
-async function gzipText(str) {
-    const bytes = new TextEncoder().encode(str);
-    if (typeof CompressionStream === 'function') {
-        const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
-        return new Uint8Array(await new Response(stream).arrayBuffer());
-    }
-    await loadScript(PAKO_URL);
-    return window.pako.gzip(bytes);
-}
+/* ---------------- ОТПРАВКА РЕЦЕПТА И ОПЛАТА ---------------- */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function buildTgsBlob() {
-    if (!S.editedData) throw new Error('Шаблон не выбран');
-    const bytes = await gzipText(JSON.stringify(S.editedData));
-    return {
-        bytes,
-        blob: new Blob([bytes], { type: 'application/x-tgsticker' }),
-    };
-}
-
-async function addStickerToTelegramPack() {
-    if (!S.editedData) return;
+async function submitPackRequest(retryAfterPay = 0) {
+    if (!S.activeItem) return;
     if (!tg?.initData) {
         toast('Откройте приложение через бота в Telegram', true);
         return;
     }
+
     const shortName = $('#packNameInput').value.trim();
     const title = $('#packTitleInput').value.trim() || 'Мои стикеры';
-    if (!/^[a-zA-Z][a-zA-Z0-9_]{2,40}$/.test(shortName)) {
+    if (!/^[a-zA-Z][a-zA-Z0-9_]{2,39}$/.test(shortName)) {
         toast('Имя набора: от 3 символов латиницы, цифр или _', true);
         return;
     }
 
-    try {
-        const { bytes, blob } = await buildTgsBlob();
-        if (bytes.length > 65536) {
-            toast('Файл больше 64 КБ — сократите текст или число цветов', true);
-            haptic('error');
-            return;
-        }
-        const btn = $('#addToPackBtn');
-        btn.disabled = true;
-        btn.textContent = 'Сохранение…';
+    const btn = $('#addToPackBtn');
+    btn.dataset.busy = '1';
+    btn.disabled = true;
+    btn.textContent = retryAfterPay > 0 ? 'Завершаем создание…' : 'Сохранение…';
 
-        const form = new FormData();
-        form.append('file', blob, 'sticker.tgs');
-        form.append('name', shortName);
-        form.append('title', title);
-        form.append('packType', S.packType);
-        form.append('emoji', '✨');
+    try {
+        let rawGlyphs = [];
+        let rawBounds = [0, -70, 100, 10];
+        if (S.text.trim()) {
+            const font = S.font || await ensureFont();
+            if (font) {
+                const extracted = extractRawGlyphs(font, S.text);
+                rawGlyphs = extracted.contours;
+                rawBounds = extracted.bounds;
+            }
+        }
 
         const res = await fetch('/api/sticker-set', {
             method: 'POST',
-            headers: initDataHeader(),
-            body: form,
+            headers: {
+                'Content-Type': 'application/json',
+                ...initDataHeader(),
+            },
+            body: JSON.stringify({
+                itemId: S.activeItem.id,
+                packName: shortName,
+                packTitle: title,
+                packType: S.packType,
+                emoji: '✨',
+                colorMap: S.colorMap,
+                text: S.text,
+                rawGlyphs,
+                rawBounds,
+                textScale: S.textScale,
+                textColorOn: S.textColorOn,
+                textFill: S.textFill,
+                textStroke: S.textStroke,
+                textStrokeWidth: S.textStrokeWidth,
+                offsetX: S.offsetX,
+                offsetY: S.offsetY,
+                scale: S.scale,
+                rotation: S.rotation,
+            }),
         });
         const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить набор');
+
+        if (data.payment_required && data.invoice_url) {
+            if (retryAfterPay > 0 && retryAfterPay < 5) {
+                await sleep(650);
+                return submitPackRequest(retryAfterPay + 1);
+            }
+            if (typeof tg?.openInvoice === 'function') {
+                btn.dataset.busy = '0';
+                btn.disabled = false;
+                renderBillingUI();
+
+                tg.openInvoice(data.invoice_url, async (status) => {
+                    if (status === 'paid') {
+                        haptic('success');
+                        toast('Оплата прошла, создаём пак…');
+                        await sleep(500);
+                        submitPackRequest(1);
+                    } else if (status === 'cancelled') {
+                        toast('Оплата отменена');
+                    } else if (status === 'failed') {
+                        haptic('error');
+                        toast('Оплата не прошла', true);
+                    }
+                });
+                return;
+            }
+            tg?.openTelegramLink?.(data.invoice_url);
+            toast('Оплатите счёт в чате и нажмите кнопку снова');
+            return;
+        }
+
+        if (!res.ok || !data.ok) {
+            throw new Error(data.error || 'Не удалось сохранить набор');
+        }
+
+        if (typeof data.credits === 'number') S.billingCredits = data.credits;
+        if (Array.isArray(data.packs)) S.userPacks = data.packs;
 
         const box = $('#packLinkResult');
         box.replaceChildren();
@@ -393,8 +509,9 @@ async function addStickerToTelegramPack() {
         haptic('error');
         toast(err.message, true);
     } finally {
-        $('#addToPackBtn').disabled = false;
-        $('#addToPackBtn').textContent = 'Сохранить в пак';
+        btn.dataset.busy = '0';
+        btn.disabled = false;
+        renderBillingUI();
     }
 }
 
@@ -422,24 +539,9 @@ async function ensureFont() {
 
 const r2 = (n) => Math.round(n * 100) / 100;
 
-function textToLottieContours(font, text, box) {
-    const [minX, minY, maxX, maxY] = box;
-    const boxW = Math.max(20, maxX - minX);
-    const boxH = Math.max(16, maxY - minY);
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-
+function extractRawGlyphs(font, text) {
     const rawPath = font.getPath(text, 0, 0, 100);
     const bb = rawPath.getBoundingBox();
-    const tw = Math.max(1, bb.x2 - bb.x1);
-    const th = Math.max(1, bb.y2 - bb.y1);
-    const tcx = (bb.x1 + bb.x2) / 2;
-    const tcy = (bb.y1 + bb.y2) / 2;
-
-    const fitScale = Math.min(boxH / th, boxW / tw) * S.textScale;
-    const mapX = (x) => r2(cx + (x - tcx) * fitScale);
-    const mapY = (y) => r2(cy + (y - tcy) * fitScale);
-
     const contours = [];
     let pts = null;
     let curX = 0, curY = 0;
@@ -466,35 +568,61 @@ function textToLottieContours(font, text, box) {
         if (cmd.type === 'M') {
             flush(false);
             curX = cmd.x; curY = cmd.y;
-            pts = [{ v: [mapX(cmd.x), mapY(cmd.y)], i: [0, 0], o: [0, 0] }];
+            pts = [{ v: [r2(cmd.x), r2(cmd.y)], i: [0, 0], o: [0, 0] }];
         } else if (cmd.type === 'L' && pts) {
             curX = cmd.x; curY = cmd.y;
-            pts.push({ v: [mapX(cmd.x), mapY(cmd.y)], i: [0, 0], o: [0, 0] });
+            pts.push({ v: [r2(cmd.x), r2(cmd.y)], i: [0, 0], o: [0, 0] });
         } else if (cmd.type === 'C' && pts) {
             const prev = pts[pts.length - 1];
-            prev.o = [r2((cmd.x1 - curX) * fitScale), r2((cmd.y1 - curY) * fitScale)];
+            prev.o = [r2(cmd.x1 - curX), r2(cmd.y1 - curY)];
             pts.push({
-                v: [mapX(cmd.x), mapY(cmd.y)],
-                i: [r2((cmd.x2 - cmd.x) * fitScale), r2((cmd.y2 - cmd.y) * fitScale)],
-                o: [0, 0]
+                v: [r2(cmd.x), r2(cmd.y)],
+                i: [r2(cmd.x2 - cmd.x), r2(cmd.y2 - cmd.y)],
+                o: [0, 0],
             });
             curX = cmd.x; curY = cmd.y;
         } else if (cmd.type === 'Q' && pts) {
             const prev = pts[pts.length - 1];
-            const o = [r2((2 / 3) * (cmd.x1 - curX) * fitScale), r2((2 / 3) * (cmd.y1 - curY) * fitScale)];
-            const i = [r2((2 / 3) * (cmd.x1 - cmd.x) * fitScale), r2((2 / 3) * (cmd.y1 - cmd.y) * fitScale)];
+            const o = [r2((2 / 3) * (cmd.x1 - curX)), r2((2 / 3) * (cmd.y1 - curY))];
+            const i = [r2((2 / 3) * (cmd.x1 - cmd.x)), r2((2 / 3) * (cmd.y1 - cmd.y))];
             prev.o = o;
-            pts.push({ v: [mapX(cmd.x), mapY(cmd.y)], i, o: [0, 0] });
+            pts.push({ v: [r2(cmd.x), r2(cmd.y)], i, o: [0, 0] });
             curX = cmd.x; curY = cmd.y;
         } else if (cmd.type === 'Z') {
             flush(true);
         }
     }
     flush(false);
-    return contours;
+    return { contours, bounds: [r2(bb.x1), r2(bb.y1), r2(bb.x2), r2(bb.y2)] };
 }
 
-/* ---------------- ПОИСК СЛОЁВ И ГЕОМЕТРИИ ---------------- */
+function fitContoursToBox(rawContours, rawBounds, box) {
+    const [minX, minY, maxX, maxY] = box;
+    const boxW = Math.max(20, maxX - minX);
+    const boxH = Math.max(16, maxY - minY);
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+
+    const [bx1, by1, bx2, by2] = rawBounds;
+    const tw = Math.max(1, bx2 - bx1);
+    const th = Math.max(1, by2 - by1);
+    const tcx = (bx1 + bx2) / 2;
+    const tcy = (by1 + by2) / 2;
+
+    const fitScale = Math.min(boxH / th, boxW / tw) * S.textScale;
+    return rawContours.map((c) => ({
+        c: c.c,
+        v: c.v.map((p) => [r2(cx + (p[0] - tcx) * fitScale), r2(cy + (p[1] - tcy) * fitScale)]),
+        i: c.i.map((p) => [r2(p[0] * fitScale), r2(p[1] * fitScale)]),
+        o: c.o.map((p) => [r2(p[0] * fitScale), r2(p[1] * fitScale)]),
+    }));
+}
+
+/* ---------------- ПОИСК СЛОЁВ И ГЕОМЕТРИИ (ДЛЯ ПРЕВЬЮ) ---------------- */
+function isInternalLayer(layer) {
+    return layer?.nm === '_stixy_wm' || layer?.nm === '_prev_scale' || layer?.nm === '_editor_transform';
+}
+
 function getReferencedAssetIds(data) {
     const used = new Set();
     const queue = [...(data.layers || [])];
@@ -549,7 +677,9 @@ function walkShapes(items, fn) {
 }
 
 function walkAllLayers(data, fn) {
-    const visit = (layers) => { if (Array.isArray(layers)) layers.forEach(fn); };
+    const visit = (layers) => {
+        if (Array.isArray(layers)) layers.forEach((l) => { if (!isInternalLayer(l)) fn(l); });
+    };
     visit(data.layers);
     if (Array.isArray(data.assets)) data.assets.forEach((a) => visit(a.layers));
 }
@@ -652,6 +782,7 @@ function listCandidateTargets(data) {
     const list = [];
     for (const scope of collectScopes(data)) {
         scope.layers.forEach((layer, idx) => {
+            if (isInternalLayer(layer)) return;
             const scopeBonus = scope.used ? 20 : 0;
             const nm = String(layer.nm || '');
             const txt = layer.ty === 5 ? String(layer.t?.d?.k?.[0]?.s?.t || '') : '';
@@ -727,6 +858,7 @@ function findSplitEmcGroup(data) {
     for (const scope of collectScopes(data)) {
         const byLetter = { e: null, m: null, c: null };
         scope.layers.forEach((layer, idx) => {
+            if (isInternalLayer(layer)) return;
             const nm = String(layer.nm || '').trim().toLowerCase();
             const txt = layer.ty === 5 ? String(layer.t?.d?.k?.[0]?.s?.t || '').trim().toLowerCase() : '';
             for (const ch of ['e', 'm', 'c']) {
@@ -818,16 +950,23 @@ function replaceColorProp(c, resolver) {
     }
 }
 
-function buildEditedLottie(rawData) {
-    const data = JSON.parse(JSON.stringify(rawData));
-    const w = data.w || 512, h = data.h || 512;
+function buildEditedPreviewLottie(previewData) {
+    const data = JSON.parse(JSON.stringify(previewData));
+    const w = data.w || 160, h = data.h || 160;
+    const prevScaleLayer = (data.layers || []).find((l) => l.nm === '_prev_scale');
+    const prevScaleFactor = Array.isArray(prevScaleLayer?.ks?.s?.k) ? (prevScaleLayer.ks.s.k[0] / 100) : (w / 512);
     const protectedTextNodes = new WeakSet();
 
     const resolved = resolveTargets(data);
     const scopes = collectScopes(data);
 
+    let rawGlyphs = null;
+    if (S.text.trim() && S.font) {
+        rawGlyphs = extractRawGlyphs(S.font, S.text);
+    }
+
     const buildTextItems = (box, origFill, origStroke, origTr) => {
-        const contours = textToLottieContours(S.font, S.text, box);
+        const contours = fitContoursToBox(rawGlyphs.contours, rawGlyphs.bounds, box);
         let fillNode = origFill || { ty: 'fl', nm: 'Fill', o: { a: 0, k: 100 }, c: { a: 0, k: [1, 1, 1, 1] }, r: 1 };
         let strokeNode = origStroke || null;
 
@@ -871,7 +1010,7 @@ function buildEditedLottie(rawData) {
                 const grp = getGroupByPath(layer, target.path);
                 if (grp) {
                     protectedTextNodes.add(grp);
-                    if (S.text.trim() && S.font) {
+                    if (rawGlyphs) {
                         const box = shapesBoundingBox(grp.it, [], true) || [-88, -22, 88, 22];
                         const { fill, stroke } = findFirstPaint(grp.it);
                         const origTr = grp.it.find((s) => s?.ty === 'tr');
@@ -880,10 +1019,10 @@ function buildEditedLottie(rawData) {
                 }
             } else if (layer.ty === 5) {
                 protectedTextNodes.add(layer);
-                if (S.text.trim() && S.font) {
+                if (rawGlyphs) {
                     const doc = layer.t?.d?.k?.[0]?.s || {};
-                    const fs = doc.s || Math.round(scope.h * 0.16);
-                    const estW = Math.max(fs * 2.5, scope.w * 0.65);
+                    const fs = doc.s || Math.round(512 * 0.16);
+                    const estW = Math.max(fs * 2.5, 512 * 0.65);
                     const box = [-estW / 2, -fs * 0.75, estW / 2, fs * 0.15];
                     const origFill = doc.fc ? { ty: 'fl', o: { a: 0, k: 100 }, c: { a: 0, k: [...doc.fc.slice(0, 3), 1] }, r: 1 } : null;
                     const origStroke = (doc.sc && doc.sw) ? { ty: 'st', lc: 2, lj: 2, ml: 4, o: { a: 0, k: 100 }, w: { a: 0, k: doc.sw }, c: { a: 0, k: [...doc.sc.slice(0, 3), 1] } } : null;
@@ -895,20 +1034,20 @@ function buildEditedLottie(rawData) {
                 }
             } else if (layer.ty === 4) {
                 protectedTextNodes.add(layer);
-                if (S.text.trim() && S.font) {
-                    const box = shapesBoundingBox(layer.shapes) || [-scope.w * 0.35, -scope.h * 0.15, scope.w * 0.35, scope.h * 0.15];
+                if (rawGlyphs) {
+                    const box = shapesBoundingBox(layer.shapes) || [-180, -76, 180, 76];
                     const { fill, stroke } = findFirstPaint(layer.shapes);
                     layer.shapes = [{ ty: 'gr', nm: 'Replaced Text', it: buildTextItems(box, fill, stroke, null) }];
                 }
             }
         }
-    } else if (resolved?.mode === 'split' && S.text.trim() && S.font) {
+    } else if (resolved?.mode === 'split' && rawGlyphs) {
         const scope = scopes.find((s) => s.id === resolved.split.scopeId);
         const [iE, iM, iC] = resolved.split.indices;
         const lM = scope?.layers?.[iM];
         if (scope && lM) {
             protectedTextNodes.add(lM);
-            const posOf = (l) => (Array.isArray(l?.ks?.p?.k) && typeof l.ks.p.k[0] === 'number' ? l.ks.p.k : [scope.w / 2, scope.h / 2]);
+            const posOf = (l) => (Array.isArray(l?.ks?.p?.k) && typeof l.ks.p.k[0] === 'number' ? l.ks.p.k : [256, 256]);
             const pE = posOf(scope.layers[iE]), pM = posOf(lM), pC = posOf(scope.layers[iC]);
             const spanW = Math.max(80, Math.abs(pC[0] - pE[0]) * 1.45);
             const localB = shapesBoundingBox(lM.shapes) || [-40, -40, 40, 40];
@@ -948,13 +1087,16 @@ function buildEditedLottie(rawData) {
         let maxInd = 0;
         for (const l of data.layers) maxInd = Math.max(maxInd, Number(l.ind) || 0);
         const nullInd = maxInd + 1;
-        for (const l of data.layers) if (l.parent == null) l.parent = nullInd;
+        for (const l of data.layers) {
+            if (l.parent == null && l.nm !== '_stixy_wm') l.parent = nullInd;
+        }
         data.layers.push({
             ddd: 0, ind: nullInd, ty: 3, nm: '_editor_transform', sr: 1,
-            ip: data.ip ?? 0, op: data.op ?? 180, st: 0, bm: 0,
+            ip: data.ip ?? 0, op: data.op ?? 60, st: 0, bm: 0,
             ks: {
-                o: { a: 0, k: 100 }, r: { a: 0, k: S.rotation },
-                p: { a: 0, k: [w / 2 + S.offsetX, h / 2 + S.offsetY, 0] },
+                o: { a: 0, k: 100 },
+                r: { a: 0, k: S.rotation },
+                p: { a: 0, k: [w / 2 + S.offsetX * prevScaleFactor, h / 2 + S.offsetY * prevScaleFactor, 0] },
                 a: { a: 0, k: [w / 2, h / 2, 0] },
                 s: { a: 0, k: [S.scale * 100, S.scale * 100, 100] }
             }
@@ -976,7 +1118,7 @@ async function applyAndRender() {
     if (S.text.trim() && !S.font) await ensureFont();
     await loadScript(LOTTIE_URL);
 
-    S.editedData = buildEditedLottie(S.activeItem.data);
+    const previewEdited = buildEditedPreviewLottie(S.activeItem.data);
     const box = $('#previewBox');
     box.classList.toggle('small', S.packType === 'emoji');
     S.currentAnim?.destroy();
@@ -984,26 +1126,12 @@ async function applyAndRender() {
 
     S.currentAnim = window.lottie.loadAnimation({
         container: box,
-        renderer: 'svg',
+        renderer: 'canvas',
         loop: true,
         autoplay: S.playing,
-        animationData: JSON.parse(JSON.stringify(S.editedData)),
+        rendererSettings: { dpr: Math.min(window.devicePixelRatio || 1, 1.75) },
+        animationData: previewEdited,
     });
-
-    try {
-        const bytes = await gzipText(JSON.stringify(S.editedData));
-        S.lastTgsSize = bytes.length;
-        const warn = $('#sizeWarning');
-        if (bytes.length > 65536) {
-            warn.textContent = `! ${(bytes.length / 1024).toFixed(1)} / 64 КБ`;
-            warn.hidden = false;
-        } else {
-            warn.hidden = true;
-        }
-    } catch {
-        S.lastTgsSize = null;
-        $('#sizeWarning').hidden = true;
-    }
 }
 
 function renderDetectedColors() {
@@ -1061,6 +1189,8 @@ function switchTab(tab) {
 
 function openExportSheet() {
     $('#packLinkResult').hidden = true;
+    renderBillingUI();
+    loadBillingState();
     $('#exportSheetBackdrop').hidden = false;
 }
 
@@ -1198,18 +1328,20 @@ function init() {
         scheduleApply(0);
     });
 
+    $('#packNameInput').addEventListener('input', renderBillingUI);
     $('#openPackSheetBtn').addEventListener('click', openExportSheet);
     $('#sheetCloseBtn').addEventListener('click', closeExportSheet);
     $('#exportSheetBackdrop').addEventListener('click', (e) => {
         if (e.target === $('#exportSheetBackdrop')) closeExportSheet();
     });
-    $('#addToPackBtn').addEventListener('click', addStickerToTelegramPack);
+    $('#addToPackBtn').addEventListener('click', () => submitPackRequest(0));
 
     window.addEventListener('resize', refreshAllSliders);
     styleColorPill($('#textFillBtn'), S.textFill);
     styleColorPill($('#textStrokeBtn'), S.textStroke);
     refreshAllSliders();
     loadCatalog();
+    loadBillingState();
 }
 
 init();
