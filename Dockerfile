@@ -1,15 +1,19 @@
 FROM python:3.11-slim
 
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
 WORKDIR /app
 
-COPY requirements.txt ./
+RUN useradd -m -u 1000 appuser
+
+COPY --chown=appuser:appuser requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py index.html ./
-COPY styles ./styles
-COPY js ./js
+COPY --chown=appuser:appuser main.py index.html ./
+COPY --chown=appuser:appuser styles ./styles
+COPY --chown=appuser:appuser js ./js
 
-RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
 USER appuser
 
 EXPOSE 7860

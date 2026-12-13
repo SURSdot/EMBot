@@ -9,12 +9,14 @@ import math
 import os
 import re
 import sqlite3
+import tempfile
 import time
 import uuid
 import zipfile
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated, Literal
 from urllib.parse import parse_qsl, quote
 
 import httpx
@@ -22,7 +24,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 BASE_DIR = Path(__file__).resolve().parent
 STYLES_DIR = BASE_DIR / "styles"
@@ -52,7 +54,11 @@ SUPABASE_ENABLED = bool(SUPABASE_URL and SUPABASE_KEY)
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 ALLOWED_USER_IDS = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip().isdigit()}
 
-DEFAULT_CACHE = "/data/tg_cache" if os.path.isdir("/data") and os.access("/data", os.W_OK) else str(BASE_DIR / "cache")
+DEFAULT_CACHE = (
+    "/data/tg_cache"
+    if os.path.isdir("/data") and os.access("/data", os.W_OK)
+    else ("/tmp/stixy_cache" if os.name != "nt" else str(Path(tempfile.gettempdir()) / "stixy_cache"))
+)
 CACHE_DIR = Path(os.getenv("CACHE_DIR", DEFAULT_CACHE)).resolve()
 ITEMS_DIR = CACHE_DIR / "items"
 PREVIEWS_DIR = CACHE_DIR / "previews_v2"
@@ -62,6 +68,8 @@ SEED_DIR = BASE_DIR / "seed"
 
 MAX_TGS_BYTES = 65_536
 MAX_CHANNEL_FILE_BYTES = 2 * 1024 * 1024
+MAX_ADMIN_ZIP_BYTES = 15 * 1024 * 1024
+MAX_ADMIN_ZIP_FILES = 200
 MAX_CHANNEL_UNPACKED_BYTES = 4 * 1024 * 1024
 MAX_SYNC_MESSAGES = int(os.getenv("MAX_SYNC_MESSAGES", "250"))
 ITEM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -116,38 +124,52 @@ class TelegramAPIError(RuntimeError):
         self.retry_after = retry_after
 
 
+FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
+
+
 class GlyphContour(BaseModel):
     c: bool = True
-    v: list[list[float]] = Field(default_factory=list, max_length=350)
-    i: list[list[float]] = Field(default_factory=list, max_length=350)
-    o: list[list[float]] = Field(default_factory=list, max_length=350)
+    v: list[Annotated[list[FiniteFloat], Field(min_length=2, max_length=3)]] = Field(default_factory=list, max_length=350)
+    i: list[Annotated[list[FiniteFloat], Field(min_length=2, max_length=3)]] = Field(default_factory=list, max_length=350)
+    o: list[Annotated[list[FiniteFloat], Field(min_length=2, max_length=3)]] = Field(default_factory=list, max_length=350)
 
 
 class StickerSetRequest(BaseModel):
-    itemId: str = Field(..., min_length=1, max_length=64)
+    itemId: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     packName: str = Field(..., min_length=3, max_length=64)
     packTitle: str = Field(default="Мои стикеры", max_length=64)
-    packType: str = Field(default="emoji")
+    packType: Literal["emoji", "sticker"] = "emoji"
     emoji: str = Field(default="✨", max_length=12)
     colorMap: dict[str, str] = Field(default_factory=dict)
     text: str = Field(default="", max_length=64)
     rawGlyphs: list[GlyphContour] = Field(default_factory=list, max_length=200)
-    rawBounds: list[float] = Field(default_factory=lambda: [0.0, -70.0, 100.0, 10.0], min_length=4, max_length=4)
-    textScale: float = Field(default=1.0, ge=0.3, le=2.5)
+    rawBounds: list[FiniteFloat] = Field(default_factory=lambda: [0.0, -70.0, 100.0, 10.0], min_length=4, max_length=4)
+    textScale: FiniteFloat = Field(default=1.0, ge=0.3, le=2.5)
     textColorOn: bool = False
-    textFill: str = "#FFFFFF"
-    textStroke: str = "#000000"
-    textStrokeWidth: float = Field(default=0.0, ge=0.0, le=40.0)
-    offsetX: float = Field(default=0.0, ge=-220.0, le=220.0)
-    offsetY: float = Field(default=0.0, ge=-220.0, le=220.0)
-    scale: float = Field(default=1.0, ge=0.2, le=2.5)
-    rotation: float = Field(default=0.0, ge=-180.0, le=180.0)
+    textFill: str = Field(default="#FFFFFF", pattern=r"^#[0-9A-Fa-f]{6}$")
+    textStroke: str = Field(default="#000000", pattern=r"^#[0-9A-Fa-f]{6}$")
+    textStrokeWidth: FiniteFloat = Field(default=0.0, ge=0.0, le=40.0)
+    offsetX: FiniteFloat = Field(default=0.0, ge=-220.0, le=220.0)
+    offsetY: FiniteFloat = Field(default=0.0, ge=-220.0, le=220.0)
+    scale: FiniteFloat = Field(default=1.0, ge=0.2, le=2.5)
+    rotation: FiniteFloat = Field(default=0.0, ge=-180.0, le=180.0)
+
+    @field_validator("colorMap")
+    @classmethod
+    def validate_color_map(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 64:
+            raise ValueError("Слишком много замен цветов")
+        for k, v in value.items():
+            if not HEX_RE.match(k) or not HEX_RE.match(v):
+                raise ValueError("Некорректный формат цвета")
+        return value
 
 
 def scrub(msg: str) -> str:
-    out = msg.replace(BOT_TOKEN, "[REDACTED]") if BOT_TOKEN else msg
-    if SUPABASE_KEY:
-        out = out.replace(SUPABASE_KEY, "[REDACTED]")
+    out = msg
+    for secret in (BOT_TOKEN, SUPABASE_KEY, PROXY_SECRET):
+        if secret:
+            out = out.replace(secret, "[REDACTED]")
     return out
 
 
@@ -196,7 +218,7 @@ async def tg_retry(method: str, **kwargs) -> dict | str | bool:
     raise TelegramAPIError("Превышен лимит попыток Telegram API")
 
 
-async def download_tg_file(file_path: str) -> bytes:
+async def download_tg_file(file_path: str, max_bytes: int = MAX_CHANNEL_FILE_BYTES) -> bytes:
     assert http_client is not None
     clean_path = file_path.lstrip("/")
     async with http_client.stream("GET", f"{TG_FILE}/{clean_path}", headers=proxy_headers()) as r:
@@ -205,8 +227,8 @@ async def download_tg_file(file_path: str) -> bytes:
         chunks = bytearray()
         async for chunk in r.aiter_bytes():
             chunks.extend(chunk)
-            if len(chunks) > MAX_CHANNEL_FILE_BYTES:
-                raise RuntimeError("Файл в канале превышает лимит 2 МБ")
+            if len(chunks) > max_bytes:
+                raise RuntimeError(f"Файл превышает лимит {max_bytes // (1024 * 1024)} МБ")
         return bytes(chunks)
 
 
@@ -675,14 +697,14 @@ def make_preview_lottie(orig: dict) -> dict:
 
     layers = data.setdefault("layers", [])
     max_ind = 0
-    for l in layers:
-        if isinstance(l, dict):
-            max_ind = max(max_ind, int(l.get("ind") or 0))
+    for layer in layers:
+        if isinstance(layer, dict):
+            max_ind = max(max_ind, int(layer.get("ind") or 0))
 
     scale_ind = max_ind + 1
-    for l in layers:
-        if isinstance(l, dict) and l.get("parent") is None:
-            l["parent"] = scale_ind
+    for layer in layers:
+        if isinstance(layer, dict) and layer.get("parent") is None:
+            layer["parent"] = scale_ind
 
     ip = data.get("ip", 0)
     op = data.get("op", 60)
@@ -714,9 +736,9 @@ def _get_referenced_asset_ids(data: dict) -> set[str]:
     queue = list(data.get("layers") or [])
     asset_map = {a.get("id"): a for a in (data.get("assets") or []) if isinstance(a, dict) and a.get("id")}
     while queue:
-        l = queue.pop(0)
-        if isinstance(l, dict) and l.get("ty") == 0:
-            ref_id = l.get("refId")
+        layer = queue.pop(0)
+        if isinstance(layer, dict) and layer.get("ty") == 0:
+            ref_id = layer.get("refId")
             if ref_id and ref_id not in used:
                 used.add(ref_id)
                 asset = asset_map.get(ref_id)
@@ -757,14 +779,14 @@ def _walk_shapes(items: object, fn) -> None:
 
 
 def _walk_all_layers(data: dict, fn) -> None:
-    for l in data.get("layers") or []:
-        if isinstance(l, dict):
-            fn(l)
-    for a in data.get("assets") or []:
-        if isinstance(a, dict):
-            for l in a.get("layers") or []:
-                if isinstance(l, dict):
-                    fn(l)
+    for layer in data.get("layers") or []:
+        if isinstance(layer, dict):
+            fn(layer)
+    for asset in data.get("assets") or []:
+        if isinstance(asset, dict):
+            for layer in asset.get("layers") or []:
+                if isinstance(layer, dict):
+                    fn(layer)
 
 
 def _apply_shape_tr(pt: list[float], tr: dict | None) -> list[float]:
@@ -1199,8 +1221,8 @@ def build_edited_lottie_server(raw_data: dict, req: StickerSetRequest) -> dict:
             l_m = scope["layers"][i_m]
             protected_ids.add(id(l_m))
 
-            def pos_of(l: dict) -> list[float]:
-                pk = ((l.get("ks") or {}).get("p") or {}).get("k")
+            def pos_of(layer: dict) -> list[float]:
+                pk = ((layer.get("ks") or {}).get("p") or {}).get("k")
                 if isinstance(pk, list) and len(pk) >= 2 and isinstance(pk[0], (int, float)):
                     return [float(pk[0]), float(pk[1])]
                 return [scope["w"] / 2.0, scope["h"] / 2.0]
@@ -1241,11 +1263,11 @@ def build_edited_lottie_server(raw_data: dict, req: StickerSetRequest) -> dict:
 
     if req.offsetX or req.offsetY or req.scale != 1.0 or req.rotation:
         layers = data.setdefault("layers", [])
-        max_ind = max((int(l.get("ind") or 0) for l in layers if isinstance(l, dict)), default=0)
+        max_ind = max((int(layer.get("ind") or 0) for layer in layers if isinstance(layer, dict)), default=0)
         null_ind = max_ind + 1
-        for l in layers:
-            if isinstance(l, dict) and l.get("parent") is None:
-                l["parent"] = null_ind
+        for layer in layers:
+            if isinstance(layer, dict) and layer.get("parent") is None:
+                layer["parent"] = null_ind
         layers.append(
             {
                 "ddd": 0,
@@ -1347,39 +1369,62 @@ def validate_lottie_dict(obj: object) -> dict:
     return obj
 
 
+def _read_zip_entry_limited(zf: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
+    with zf.open(name) as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Файл внутри архива превышает лимит распаковки")
+    return data
+
+
+def _loads_lottie_json_bytes(raw_bytes: bytes) -> dict:
+    try:
+        obj = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
+        raise ValueError("Некорректный JSON Lottie-файла") from e
+    return validate_lottie_dict(obj)
+
+
 def unpack_to_lottie_json(raw: bytes, filename: str) -> dict:
     if raw[:2] == b"\x1f\x8b":
-        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
-            unpacked = gz.read(MAX_CHANNEL_UNPACKED_BYTES + 1)
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+                unpacked = gz.read(MAX_CHANNEL_UNPACKED_BYTES + 1)
+        except (OSError, EOFError) as e:
+            raise ValueError("Повреждённый .tgs файл") from e
         if len(unpacked) > MAX_CHANNEL_UNPACKED_BYTES:
             raise ValueError("Распакованный .tgs слишком велик")
-        return validate_lottie_dict(json.loads(unpacked.decode("utf-8")))
+        return _loads_lottie_json_bytes(unpacked)
 
     if raw[:2] == b"PK":
-        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-            total = sum(info.file_size for info in zf.infolist())
-            if total > MAX_CHANNEL_UNPACKED_BYTES:
-                raise ValueError("Архив .lottie превышает лимит распаковки")
-            target = None
-            if "manifest.json" in zf.namelist():
-                try:
-                    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-                    anim_id = (manifest.get("animations") or [{}])[0].get("id")
-                    for cand in (f"animations/{anim_id}.json", f"a/{anim_id}.json"):
-                        if anim_id and cand in zf.namelist():
-                            target = cand
-                            break
-                except Exception:
-                    pass
-            if not target:
-                target = next((n for n in zf.namelist() if n.endswith(".json") and not n.endswith("manifest.json")), None)
-            if not target:
-                raise ValueError("В .lottie не найден JSON")
-            return validate_lottie_dict(json.loads(zf.read(target).decode("utf-8")))
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                total = sum(info.file_size for info in zf.infolist())
+                if total > MAX_CHANNEL_UNPACKED_BYTES:
+                    raise ValueError("Архив .lottie превышает лимит распаковки")
+                target = None
+                if "manifest.json" in zf.namelist():
+                    try:
+                        manifest_raw = _read_zip_entry_limited(zf, "manifest.json", 256 * 1024)
+                        manifest = json.loads(manifest_raw.decode("utf-8"))
+                        anim_id = (manifest.get("animations") or [{}])[0].get("id")
+                        for cand in (f"animations/{anim_id}.json", f"a/{anim_id}.json"):
+                            if anim_id and cand in zf.namelist():
+                                target = cand
+                                break
+                    except Exception:
+                        pass
+                if not target:
+                    target = next((n for n in zf.namelist() if n.endswith(".json") and not n.endswith("manifest.json")), None)
+                if not target:
+                    raise ValueError("В .lottie не найден JSON")
+                return _loads_lottie_json_bytes(_read_zip_entry_limited(zf, target, MAX_CHANNEL_UNPACKED_BYTES))
+        except zipfile.BadZipFile as e:
+            raise ValueError("Повреждённый .lottie архив") from e
 
     if len(raw) > MAX_CHANNEL_UNPACKED_BYTES:
         raise ValueError("JSON слишком велик")
-    return validate_lottie_dict(json.loads(raw.decode("utf-8")))
+    return _loads_lottie_json_bytes(raw)
 
 
 def normalize_category(raw: str) -> str:
@@ -1641,7 +1686,7 @@ def seed_initial_cache() -> None:
             (PREVIEWS_DIR / f"{item_id}.json").write_text(json.dumps(make_preview_lottie(lottie_obj), separators=(",", ":")), "utf-8")
             items.append({"id": item_id, "name": p.name, "category": "", "w": lottie_obj.get("w", 512), "h": lottie_obj.get("h", 512), "updatedAt": int(time.time())})
         except Exception as e:
-            print(f"Seed skip {p.name}: {e}")
+            print(f"Seed skip {p.name}:", scrub(str(e)))
     if items:
         write_index_atomic(items)
 
@@ -1924,17 +1969,19 @@ async def _collect_admin_message_into_session(msg: dict, sess: dict) -> int:
         fname = (doc.get("file_name") or "").strip()
         mime = (doc.get("mime_type") or "").lower()
         if fname.lower().endswith(".zip"):
-            if (doc.get("file_size") or 0) > 15 * 1024 * 1024:
+            if (doc.get("file_size") or 0) > MAX_ADMIN_ZIP_BYTES:
                 raise ValueError("ZIP-архив превышает 15 МБ")
             file_info = await tg_retry("getFile", json={"file_id": doc["file_id"]})
-            raw_zip = await download_tg_file(file_info["file_path"])
+            raw_zip = await download_tg_file(file_info["file_path"], max_bytes=MAX_ADMIN_ZIP_BYTES)
             with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
-                for name in sorted(zf.namelist()):
-                    if name.endswith("/") or name.endswith("manifest.json"):
-                        continue
-                    if not name.lower().endswith((".json", ".tgs", ".lottie")):
-                        continue
-                    raw = zf.read(name)
+                entries = [
+                    n for n in sorted(zf.namelist())
+                    if not n.endswith("/") and not n.endswith("manifest.json") and n.lower().endswith((".json", ".tgs", ".lottie"))
+                ]
+                if len(entries) > MAX_ADMIN_ZIP_FILES:
+                    raise ValueError(f"В архиве слишком много файлов (макс. {MAX_ADMIN_ZIP_FILES})")
+                for name in entries:
+                    raw = _read_zip_entry_limited(zf, name, MAX_CHANNEL_UNPACKED_BYTES)
                     lottie_obj = unpack_to_lottie_json(raw, name)
                     sess["items"].append({"lottie": lottie_obj, "name": Path(name).name})
                     added += 1
@@ -2309,7 +2356,7 @@ async def handle_update(upd: dict) -> None:
         except Exception as e:
             if created_implicitly and not sess["items"]:
                 admin_add_sessions.pop(user_id, None)
-            await tg("sendMessage", json={"chat_id": chat_id, "text": f"Ошибка чтения: {e}"})
+            await tg("sendMessage", json={"chat_id": chat_id, "text": f"Ошибка чтения: {scrub(str(e))[:200]}"})
             return
 
     if user_id in ADMIN_IDS and text == "/sync":
@@ -2556,6 +2603,19 @@ async def get_catalog_item_preview(item_id: str, x_telegram_init_data: str | Non
     )
 
 
+def _safe_tg_pack_error(err: Exception, *, is_paid_pack: bool = False) -> str:
+    if isinstance(err, TelegramAPIError):
+        msg = str(err).upper()
+        if "STICKERSET_INVALID" in msg or "PEER_ID_INVALID" in msg:
+            return "Это короткое имя уже занято — выберите другое"
+        if "STICKERS_TOO_MUCH" in msg:
+            return "В этом наборе достигнут лимит стикеров"
+        if "STICKER_PNG_DIMENSIONS" in msg or "STICKER_TGS_NOTGS" in msg:
+            return "Шаблон не соответствует требованиям Telegram"
+        return "Ошибка Telegram API при сохранении набора"
+    return "Внутренняя ошибка сервера при сохранении набора"
+
+
 @app.post("/api/sticker-set")
 async def sticker_set(
     req: StickerSetRequest,
@@ -2571,13 +2631,16 @@ async def sticker_set(
     if not orig_path or not orig_path.is_file():
         return {"ok": False, "error": "Шаблон не найден на сервере"}
 
-    raw_name = "".join(c for c in req.packName.strip() if c.isalnum() or c == "_")[:40]
-    if not re.match(r"^[a-zA-Z][a-zA-Z0-9_]{2,39}$", raw_name):
+    raw_name = "".join(c for c in req.packName.strip() if c.isalnum() or c == "_")
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9_]{2,63}$", raw_name):
         return {"ok": False, "error": "Имя набора: от 3 символов латиницы, цифр или _"}
 
     bot_name = await get_bot_username()
     suffix = f"_by_{bot_name}"
     short_name = raw_name if raw_name.lower().endswith(suffix.lower()) else f"{raw_name}{suffix}"
+    if len(short_name) > 64:
+        max_len = max(3, 64 - len(suffix))
+        return {"ok": False, "error": f"Имя набора слишком длинное (макс. {max_len} символов)"}
     clean_title = req.packTitle.strip()[:64] or "Мои стикеры"
     clean_emoji = (req.emoji.strip() or "✨")[:8]
     pack_type = "emoji" if req.packType == "emoji" else "sticker"
@@ -2598,7 +2661,8 @@ async def sticker_set(
                 "packs": packs,
             }
         except Exception as e:
-            return {"ok": False, "error": f"Не удалось выставить счёт: {e}"}
+            print("create_stars_invoice_link error:", scrub(str(e)))
+            return {"ok": False, "error": "Не удалось выставить счёт. Попробуйте позже"}
 
     try:
         orig_json = json.loads(orig_path.read_text("utf-8"))
@@ -2635,7 +2699,8 @@ async def sticker_set(
             }
         except Exception as e:
             if "STICKERSET_INVALID" not in str(e):
-                return {"ok": False, "error": str(e)}
+                print("addStickerToSet error:", scrub(str(e)))
+                return {"ok": False, "error": _safe_tg_pack_error(e, is_paid_pack=True)}
             try:
                 data = {
                     "user_id": str(uid),
@@ -2660,7 +2725,8 @@ async def sticker_set(
                     "packs": packs,
                 }
             except Exception as e2:
-                return {"ok": False, "error": str(e2)}
+                print("createNewStickerSet recreate error:", scrub(str(e2)))
+                return {"ok": False, "error": _safe_tg_pack_error(e2, is_paid_pack=True)}
 
     pack_exists = False
     try:
@@ -2668,7 +2734,8 @@ async def sticker_set(
         pack_exists = True
     except TelegramAPIError as e:
         if "STICKERSET_INVALID" not in str(e):
-            return {"ok": False, "error": str(e)}
+            print("getStickerSet error:", scrub(str(e)))
+            return {"ok": False, "error": _safe_tg_pack_error(e)}
 
     created = False
     if pack_exists:
@@ -2679,9 +2746,8 @@ async def sticker_set(
                 files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
             )
         except Exception as e:
-            if "STICKERSET_INVALID" in str(e) or "PEER_ID_INVALID" in str(e):
-                return {"ok": False, "error": "Это короткое имя уже занято — выберите другое"}
-            return {"ok": False, "error": str(e)}
+            print("addStickerToSet error:", scrub(str(e)))
+            return {"ok": False, "error": _safe_tg_pack_error(e)}
     else:
         try:
             data = {
@@ -2699,7 +2765,8 @@ async def sticker_set(
             )
             created = True
         except Exception as e:
-            return {"ok": False, "error": str(e)}
+            print("createNewStickerSet error:", scrub(str(e)))
+            return {"ok": False, "error": _safe_tg_pack_error(e)}
 
     async with db_lock:
         new_credits = await db_consume_credit_and_register_pack(uid, short_name, clean_title, pack_type)
@@ -2714,4 +2781,13 @@ async def sticker_set(
     }
 
 
-app.mount("/", StaticFiles(directory=str(BASE_DIR), html=True), name="static")
+@app.get("/")
+async def index_page():
+    index_path = BASE_DIR / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(404, "Not found")
+    return FileResponse(index_path, media_type="text/html")
+
+
+if (BASE_DIR / "js").is_dir():
+    app.mount("/js", StaticFiles(directory=str(BASE_DIR / "js")), name="js")
