@@ -1867,7 +1867,7 @@ def start_background_sync(force: bool = False) -> asyncio.Task | None:
     return sync_task
 
 
-# ---------------- АДМИНСКИЙ ПОТОК /addstickers ----------------
+# ---------------- АДМИНСКИЙ ПОТОК /addstickers И /pushchannel ----------------
 def _session_category_markup(session_id: str) -> dict:
     return {
         "inline_keyboard": [
@@ -1983,7 +1983,6 @@ def _pack_as_channel_document(item_uuid: str, lottie_obj: dict) -> tuple[str, by
     if len(json_bytes) <= MAX_CHANNEL_FILE_BYTES:
         return f"{item_uuid}.json", json_bytes, "application/json"
 
-    # Если JSON > 2 МБ, упаковываем в .lottie (Telegram никогда не превращает .lottie в стикер)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps({"animations": [{"id": "anim"}]}))
@@ -2046,6 +2045,8 @@ async def _publish_session_to_channel(user_id: int, chat_id: int, message_id: in
                 category=category,
                 message_id=mid,
             )
+            if entry.get("replace_id"):
+                await remove_template_from_cache(entry["replace_id"])
             saved_count += 1
         except Exception as e:
             last_error = scrub(str(e))
@@ -2217,6 +2218,63 @@ async def handle_update(upd: dict) -> None:
         )
         return
 
+    if user_id in ADMIN_IDS and text == "/pushchannel":
+        old = admin_add_sessions.pop(user_id, None)
+        if old and old.get("timer_task") and not old["timer_task"].done():
+            old["timer_task"].cancel()
+
+        adm_ids: list[str] = []
+        seen: set[str] = set()
+        if SUPABASE_ENABLED:
+            try:
+                for r in await sb_list_templates():
+                    rid = str(r.get("id") or "")
+                    if rid.startswith("adm_") and rid not in seen:
+                        seen.add(rid)
+                        adm_ids.append(rid)
+            except Exception:
+                pass
+        for x in read_index():
+            xid = str(x.get("id") or "")
+            if xid.startswith("adm_") and xid not in seen:
+                seen.add(xid)
+                adm_ids.append(xid)
+
+        if not adm_ids:
+            await tg("sendMessage", json={"chat_id": chat_id, "text": "Нет стикеров (adm_*), ожидающих отправки в канал."})
+            return
+
+        sess = {
+            "id": uuid.uuid4().hex[:10],
+            "items": [],
+            "prompt_msg_id": None,
+            "timer_task": None,
+        }
+        for aid in adm_ids:
+            try:
+                p = await ensure_template_cached(aid)
+                if p and p.is_file():
+                    lottie_obj = json.loads(p.read_text("utf-8"))
+                    sess["items"].append({"lottie": lottie_obj, "name": aid, "replace_id": aid})
+            except Exception as e:
+                print(f"pushchannel load {aid} error:", scrub(str(e)))
+
+        if not sess["items"]:
+            await tg("sendMessage", json={"chat_id": chat_id, "text": "Не удалось загрузить ни одного adm_* файла."})
+            return
+
+        admin_add_sessions[user_id] = sess
+        sent = await tg(
+            "sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": f"Найдено неотправленных стикеров: {len(sess['items'])}. Выберите категорию для публикации в канал:",
+                "reply_markup": _session_category_markup(sess["id"]),
+            },
+        )
+        sess["prompt_msg_id"] = sent["message_id"]
+        return
+
     if user_id in ADMIN_IDS and text == "/cancel":
         old = admin_add_sessions.pop(user_id, None)
         if old and old.get("timer_task") and not old["timer_task"].done():
@@ -2224,26 +2282,34 @@ async def handle_update(upd: dict) -> None:
         await tg("sendMessage", json={"chat_id": chat_id, "text": "Отменено." if old else "Нет активной загрузки."})
         return
 
-    if user_id in ADMIN_IDS and user_id in admin_add_sessions:
-        sess = admin_add_sessions[user_id]
+    # Админ может отправлять файлы/стикеры как после /addstickers, так и напрямую в бота
+    if user_id in ADMIN_IDS and (user_id in admin_add_sessions or msg.get("document") or msg.get("sticker")):
+        created_implicitly = False
+        sess = admin_add_sessions.get(user_id)
+        if not sess:
+            sess = {
+                "id": uuid.uuid4().hex[:10],
+                "items": [],
+                "prompt_msg_id": None,
+                "timer_task": None,
+            }
+            admin_add_sessions[user_id] = sess
+            created_implicitly = True
         try:
             count_added = await _collect_admin_message_into_session(msg, sess)
             if count_added > 0:
                 delay = 0.9 if msg.get("media_group_id") else 0.7
                 _schedule_category_prompt(user_id, chat_id, sess, delay=delay)
                 return
+            if created_implicitly and not sess["items"]:
+                admin_add_sessions.pop(user_id, None)
+                await tg("sendMessage", json={"chat_id": chat_id, "text": "Формат не поддерживается. Отправьте .tgs, .json, .lottie или .zip."})
+                return
         except Exception as e:
+            if created_implicitly and not sess["items"]:
+                admin_add_sessions.pop(user_id, None)
             await tg("sendMessage", json={"chat_id": chat_id, "text": f"Ошибка чтения: {e}"})
             return
-
-    if user_id in ADMIN_IDS and (msg.get("document") or msg.get("sticker")):
-        try:
-            saved_id = await ingest_message(msg, f"adm_{msg['message_id']}")
-            if saved_id:
-                await tg("sendMessage", json={"chat_id": chat_id, "text": f"Добавлено в каталог (id: {saved_id})"})
-        except Exception as e:
-            await tg("sendMessage", json={"chat_id": chat_id, "text": f"Не удалось импортировать: {e}"})
-        return
 
     if user_id in ADMIN_IDS and text == "/sync":
         await tg("sendMessage", json={"chat_id": chat_id, "text": "Синхронизация каталога с каналом…"})
