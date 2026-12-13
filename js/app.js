@@ -725,7 +725,7 @@ function fitContoursToBox(rawContours, rawBounds, box) {
 
 /* ---------------- ПОИСК СЛОЁВ И ГЕОМЕТРИИ (ДЛЯ ПРЕВЬЮ) ---------------- */
 function isInternalLayer(layer) {
-    return layer?.nm === '_stixy_wm' || layer?.nm === '_prev_scale' || layer?.nm === '_editor_transform';
+    return layer?.nm === '_prev_scale' || layer?.nm === '_editor_transform';
 }
 
 function getReferencedAssetIds(data) {
@@ -1055,14 +1055,30 @@ function replaceColorProp(c, resolver) {
     }
 }
 
+function resolvePreviewTargets(data) {
+    const serverDesc = data?._stixy_targets;
+    if (serverDesc && typeof serverDesc === 'object') {
+        if (serverDesc.mode === 'multi' && Array.isArray(serverDesc.targets) && serverDesc.targets.length) {
+            return { mode: 'multi', targets: serverDesc.targets, origW: serverDesc.origW, origH: serverDesc.origH };
+        }
+        if (serverDesc.mode === 'split' && serverDesc.split) {
+            return { mode: 'split', split: serverDesc.split, origW: serverDesc.origW, origH: serverDesc.origH };
+        }
+        if (serverDesc.mode === 'none') return null;
+    }
+    return resolveTargets(data);
+}
+
 function buildEditedPreviewLottie(previewData) {
     const data = JSON.parse(JSON.stringify(previewData));
     const w = data.w || 160, h = data.h || 160;
     const prevScaleLayer = (data.layers || []).find((l) => l.nm === '_prev_scale');
     const prevScaleFactor = Array.isArray(prevScaleLayer?.ks?.s?.k) ? (prevScaleLayer.ks.s.k[0] / 100) : (w / 512);
+    const origW = data._stixy_targets?.origW || Math.round(w / prevScaleFactor) || 512;
+    const origH = data._stixy_targets?.origH || Math.round(h / prevScaleFactor) || 512;
     const protectedTextNodes = new WeakSet();
 
-    const resolved = resolveTargets(data);
+    const resolved = resolvePreviewTargets(data);
     const scopes = collectScopes(data);
 
     let rawGlyphs = null;
@@ -1116,7 +1132,7 @@ function buildEditedPreviewLottie(previewData) {
                 if (grp) {
                     protectedTextNodes.add(grp);
                     if (rawGlyphs) {
-                        const box = shapesBoundingBox(grp.it, [], true) || [-88, -22, 88, 22];
+                        const box = target.box || shapesBoundingBox(grp.it, [], true) || [-88, -22, 88, 22];
                         const { fill, stroke } = findFirstPaint(grp.it);
                         const origTr = grp.it.find((s) => s?.ty === 'tr');
                         grp.it = buildTextItems(box, fill, stroke, origTr);
@@ -1126,9 +1142,9 @@ function buildEditedPreviewLottie(previewData) {
                 protectedTextNodes.add(layer);
                 if (rawGlyphs) {
                     const doc = layer.t?.d?.k?.[0]?.s || {};
-                    const fs = doc.s || Math.round(512 * 0.16);
-                    const estW = Math.max(fs * 2.5, 512 * 0.65);
-                    const box = [-estW / 2, -fs * 0.75, estW / 2, fs * 0.15];
+                    const fs = doc.s || Math.round(origH * 0.16);
+                    const estW = Math.max(fs * 2.5, origW * 0.65);
+                    const box = target.box || [-estW / 2, -fs * 0.75, estW / 2, fs * 0.15];
                     const origFill = doc.fc ? { ty: 'fl', o: { a: 0, k: 100 }, c: { a: 0, k: [...doc.fc.slice(0, 3), 1] }, r: 1 } : null;
                     const origStroke = (doc.sc && doc.sw) ? { ty: 'st', lc: 2, lj: 2, ml: 4, o: { a: 0, k: 100 }, w: { a: 0, k: doc.sw }, c: { a: 0, k: [...doc.sc.slice(0, 3), 1] } } : null;
                     layer.ty = 4;
@@ -1140,7 +1156,7 @@ function buildEditedPreviewLottie(previewData) {
             } else if (layer.ty === 4) {
                 protectedTextNodes.add(layer);
                 if (rawGlyphs) {
-                    const box = shapesBoundingBox(layer.shapes) || [-180, -76, 180, 76];
+                    const box = target.box || shapesBoundingBox(layer.shapes) || [-origW * 0.35, -origH * 0.15, origW * 0.35, origH * 0.15];
                     const { fill, stroke } = findFirstPaint(layer.shapes);
                     layer.shapes = [{ ty: 'gr', nm: 'Replaced Text', it: buildTextItems(box, fill, stroke, null) }];
                 }
@@ -1152,7 +1168,7 @@ function buildEditedPreviewLottie(previewData) {
         const lM = scope?.layers?.[iM];
         if (scope && lM) {
             protectedTextNodes.add(lM);
-            const posOf = (l) => (Array.isArray(l?.ks?.p?.k) && typeof l.ks.p.k[0] === 'number' ? l.ks.p.k : [256, 256]);
+            const posOf = (l) => (Array.isArray(l?.ks?.p?.k) && typeof l.ks.p.k[0] === 'number' ? l.ks.p.k : [origW / 2, origH / 2]);
             const pE = posOf(scope.layers[iE]), pM = posOf(lM), pC = posOf(scope.layers[iC]);
             const spanW = Math.max(80, Math.abs(pC[0] - pE[0]) * 1.45);
             const localB = shapesBoundingBox(lM.shapes) || [-40, -40, 40, 40];
@@ -1193,7 +1209,7 @@ function buildEditedPreviewLottie(previewData) {
         for (const l of data.layers) maxInd = Math.max(maxInd, Number(l.ind) || 0);
         const nullInd = maxInd + 1;
         for (const l of data.layers) {
-            if (l.parent == null && l.nm !== '_stixy_wm') l.parent = nullInd;
+            if (l.parent == null) l.parent = nullInd;
         }
         data.layers.push({
             ddd: 0, ind: nullInd, ty: 3, nm: '_editor_transform', sr: 1,

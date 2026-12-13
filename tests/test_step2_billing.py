@@ -13,6 +13,9 @@ os.environ.setdefault("BOT_TOKEN", "123456:TEST_TOKEN_SECRET")
 os.environ.setdefault("PROXY_SECRET", "super_proxy_secret_value")
 
 import main  # noqa: E402
+from app import billing, bot_handlers, catalog_sync, config, models, telegram_client  # noqa: E402
+from app.repositories import sqlite as sqlite_repo  # noqa: E402
+from app.repositories import supabase as supabase_repo  # noqa: E402
 
 
 def make_init_data(user_id: int = 42, token: str = "123456:TEST_TOKEN_SECRET") -> str:
@@ -35,14 +38,12 @@ def isolated_sqlite(tmp_path, monkeypatch):
     orig_item = items_dir / "item_1.json"
     orig_item.write_text(json.dumps({"v": "5.7.4", "w": 512, "h": 512, "layers": []}), "utf-8")
 
-    monkeypatch.setattr(main, "SUPABASE_ENABLED", False)
-    monkeypatch.setattr(main, "CACHE_DIR", tmp_path)
-    monkeypatch.setattr(main, "ITEMS_DIR", items_dir)
-    monkeypatch.setattr(main, "DB_FILE", db_path)
-    monkeypatch.setattr(main, "ALLOW_SQLITE_FALLBACK", True)
-    if hasattr(main, "billing_repo"):
-        monkeypatch.setattr(main, "billing_repo", main.SqliteBillingRepo(db_path))
-    main.init_db()
+    monkeypatch.setattr(config.settings, "supabase_url", "")
+    monkeypatch.setattr(config.settings, "supabase_key", "")
+    monkeypatch.setattr(config.settings, "cache_dir", tmp_path)
+    monkeypatch.setattr(config.settings, "allow_sqlite_fallback", True)
+    monkeypatch.setattr(billing, "billing_repo", sqlite_repo.SqliteBillingRepo(db_path))
+    sqlite_repo.init_db(db_path)
 
     async def fake_ensure(item_id, row_hint=None):
         return orig_item
@@ -50,22 +51,22 @@ def isolated_sqlite(tmp_path, monkeypatch):
     async def fake_bot_username():
         return "stixy_test_bot"
 
-    monkeypatch.setattr(main, "ensure_template_cached", fake_ensure)
-    monkeypatch.setattr(main, "get_bot_username", fake_bot_username)
+    monkeypatch.setattr(catalog_sync, "ensure_template_cached", fake_ensure)
+    monkeypatch.setattr(telegram_client, "get_bot_username", fake_bot_username)
     return db_path
 
 
 @pytest.mark.asyncio
 async def test_parallel_sticker_set_with_one_credit_creates_only_one_pack(isolated_sqlite, monkeypatch):
     uid = 7001
-    await main.db_grant_credits(uid, 1)
+    await billing.db_grant_credits(uid, 1)
 
     tg_calls = []
 
     async def fake_tg(method, **kwargs):
         tg_calls.append(method)
         if method == "getStickerSet":
-            raise main.TelegramAPIError("Bad Request: STICKERSET_INVALID", error_code=400)
+            raise models.TelegramAPIError("Bad Request: STICKERSET_INVALID", error_code=400)
         if method == "createNewStickerSet":
             await asyncio.sleep(0.08)
             return True
@@ -73,7 +74,7 @@ async def test_parallel_sticker_set_with_one_credit_creates_only_one_pack(isolat
             return "https://t.me/$fake_invoice"
         return True
 
-    monkeypatch.setattr(main, "tg", fake_tg)
+    monkeypatch.setattr(telegram_client, "tg", fake_tg)
 
     headers = {"X-Telegram-Init-Data": make_init_data(user_id=uid)}
     async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
@@ -86,7 +87,7 @@ async def test_parallel_sticker_set_with_one_credit_creates_only_one_pack(isolat
     successes = [b for b in (b1, b2) if b.get("ok") is True]
     assert len(successes) == 1, f"Expected exactly 1 pack created, got: {b1}, {b2}"
     assert tg_calls.count("createNewStickerSet") == 1
-    credits, packs = await main.db_get_user_state(uid)
+    credits, packs = await billing.db_get_user_state(uid)
     assert credits == 0
     assert len(packs) == 1
 
@@ -94,20 +95,19 @@ async def test_parallel_sticker_set_with_one_credit_creates_only_one_pack(isolat
 @pytest.mark.asyncio
 async def test_refund_checks_get_sticker_set_and_commits_if_created(isolated_sqlite, monkeypatch):
     uid = 7002
-    await main.db_grant_credits(uid, 1)
+    await billing.db_grant_credits(uid, 1)
 
     async def fake_tg(method, **kwargs):
         if method == "getStickerSet":
-            # First call before createNewStickerSet: not found; second call after timeout: exists!
             if not hasattr(fake_tg, "created"):
-                raise main.TelegramAPIError("STICKERSET_INVALID", error_code=400)
+                raise models.TelegramAPIError("STICKERSET_INVALID", error_code=400)
             return {"name": "pack_timeout_by_stixy_test_bot", "stickers": [{"file_id": "x"}]}
         if method == "createNewStickerSet":
             fake_tg.created = True
-            raise main.TelegramAPIError("Ошибка связи с Telegram API")
+            raise models.TelegramAPIError("Ошибка связи с Telegram API")
         return True
 
-    monkeypatch.setattr(main, "tg", fake_tg)
+    monkeypatch.setattr(telegram_client, "tg", fake_tg)
     headers = {"X-Telegram-Init-Data": make_init_data(user_id=uid)}
     async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
         r = await client.post("/api/sticker-set", headers=headers, json={"itemId": "item_1", "packName": "pack_timeout"})
@@ -115,7 +115,7 @@ async def test_refund_checks_get_sticker_set_and_commits_if_created(isolated_sql
     body = r.json()
     assert body["ok"] is True
     assert body["created"] is True
-    credits, packs = await main.db_get_user_state(uid)
+    credits, packs = await billing.db_get_user_state(uid)
     assert credits == 0
     assert len(packs) == 1
 
@@ -123,43 +123,42 @@ async def test_refund_checks_get_sticker_set_and_commits_if_created(isolated_sql
 @pytest.mark.asyncio
 async def test_refund_on_confirmed_absent_pack_is_idempotent(isolated_sqlite, monkeypatch):
     uid = 7003
-    await main.db_grant_credits(uid, 1)
+    await billing.db_grant_credits(uid, 1)
 
     async def fake_tg(method, **kwargs):
         if method == "getStickerSet":
-            raise main.TelegramAPIError("STICKERSET_INVALID", error_code=400)
+            raise models.TelegramAPIError("STICKERSET_INVALID", error_code=400)
         if method == "createNewStickerSet":
-            raise main.TelegramAPIError("Ошибка связи с Telegram API")
+            raise models.TelegramAPIError("Ошибка связи с Telegram API")
         return True
 
-    monkeypatch.setattr(main, "tg", fake_tg)
+    monkeypatch.setattr(telegram_client, "tg", fake_tg)
     headers = {"X-Telegram-Init-Data": make_init_data(user_id=uid)}
     async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
         r = await client.post("/api/sticker-set", headers=headers, json={"itemId": "item_1", "packName": "pack_fail"})
 
     body = r.json()
     assert body["ok"] is False
-    credits, packs = await main.db_get_user_state(uid)
+    credits, packs = await billing.db_get_user_state(uid)
     assert credits == 1
     assert packs == []
 
-    # Idempotent double-refund must not grant extra credits
-    repo = main.billing_repo
+    repo = billing.billing_repo
     res = await repo.reserve_pack_credit(uid, "pack_x_by_stixy_test_bot", "T", "emoji")
     assert res["ok"] is True
     r1 = await repo.refund_pack_reservation(res["reservation_id"], uid)
     r2 = await repo.refund_pack_reservation(res["reservation_id"], uid)
     assert r1 is True
     assert r2 is False
-    credits_after, _ = await main.db_get_user_state(uid)
+    credits_after, _ = await billing.db_get_user_state(uid)
     assert credits_after == 1
 
 
 @pytest.mark.asyncio
 async def test_stale_reservation_reconciler_refunds_absent_and_commits_existing(isolated_sqlite, monkeypatch):
     uid = 7004
-    await main.db_grant_credits(uid, 2)
-    repo = main.billing_repo
+    await billing.db_grant_credits(uid, 2)
+    repo = billing.billing_repo
 
     old_ts = int(time.time()) - 600
     res_absent = await repo.reserve_pack_credit(uid, "absent_pack_by_bot", "A", "emoji", now=old_ts)
@@ -171,13 +170,13 @@ async def test_stale_reservation_reconciler_refunds_absent_and_commits_existing(
             name = (kwargs.get("json") or {}).get("name")
             if name == "exists_pack_by_bot":
                 return {"name": name, "stickers": [{"file_id": "s1"}]}
-            raise main.TelegramAPIError("STICKERSET_INVALID", error_code=400)
+            raise models.TelegramAPIError("STICKERSET_INVALID", error_code=400)
         return True
 
-    monkeypatch.setattr(main, "tg", fake_tg)
-    await main.reconcile_stale_reservations(ttl_sec=120)
+    monkeypatch.setattr(telegram_client, "tg", fake_tg)
+    await billing.reconcile_stale_reservations(ttl_sec=120)
 
-    credits, packs = await main.db_get_user_state(uid)
+    credits, packs = await billing.db_get_user_state(uid)
     assert credits == 1
     assert [p["shortName"] for p in packs] == ["exists_pack_by_bot"]
 
@@ -194,10 +193,10 @@ async def test_pre_checkout_always_answers_even_on_db_error(isolated_sqlite, mon
             answered.append(kwargs.get("json"))
         return True
 
-    monkeypatch.setattr(main, "db_check_pre_checkout", broken_check)
-    monkeypatch.setattr(main, "tg", fake_tg)
+    monkeypatch.setattr(billing, "db_check_pre_checkout", broken_check)
+    monkeypatch.setattr(telegram_client, "tg", fake_tg)
 
-    await main.handle_update({
+    await bot_handlers.handle_update({
         "pre_checkout_query": {
             "id": "pq_123",
             "from": {"id": 888},
@@ -217,16 +216,16 @@ async def test_pre_checkout_always_answers_even_on_db_error(isolated_sqlite, mon
 async def test_payment_flow_and_charge_id_idempotency(isolated_sqlite, monkeypatch):
     uid = 7005
     payload = "stixy:7005:pay1"
-    await main.db_create_invoice(payload, uid, 25)
+    await billing.db_create_invoice(payload, uid, 25)
 
-    assert await main.db_check_pre_checkout(payload, uid, "XTR", 25) is True
-    assert await main.db_check_pre_checkout(payload, uid, "USD", 25) is False
-    assert await main.db_check_pre_checkout(payload, uid + 1, "XTR", 25) is False
-    assert await main.db_check_pre_checkout(payload, uid, "XTR", 10) is False
+    assert await billing.db_check_pre_checkout(payload, uid, "XTR", 25) is True
+    assert await billing.db_check_pre_checkout(payload, uid, "USD", 25) is False
+    assert await billing.db_check_pre_checkout(payload, uid + 1, "XTR", 25) is False
+    assert await billing.db_check_pre_checkout(payload, uid, "XTR", 10) is False
 
-    assert await main.db_mark_invoice_paid(payload, uid, "XTR", 25, "chg_1") is True
-    assert await main.db_mark_invoice_paid(payload, uid, "XTR", 25, "chg_1") is False
-    credits, _ = await main.db_get_user_state(uid)
+    assert await billing.db_mark_invoice_paid(payload, uid, "XTR", 25, "chg_1") is True
+    assert await billing.db_mark_invoice_paid(payload, uid, "XTR", 25, "chg_1") is False
+    credits, _ = await billing.db_get_user_state(uid)
     assert credits == 1
 
 
@@ -246,8 +245,8 @@ async def test_supabase_repo_uses_atomic_rpc(monkeypatch):
             return [{"refunded": True, "credits": 3}]
         return None
 
-    monkeypatch.setattr(main, "sb_request", fake_sb)
-    repo = main.SupabaseBillingRepo()
+    monkeypatch.setattr(supabase_repo, "sb_request", fake_sb)
+    repo = supabase_repo.SupabaseBillingRepo()
     assert await repo.mark_invoice_paid("p1", 10, "XTR", 25, "c1") is True
     assert await repo.grant_credits(10, 2) == 3
     res = await repo.reserve_pack_credit(10, "pack_by_bot", "T", "emoji")
@@ -262,18 +261,18 @@ async def test_supabase_repo_uses_atomic_rpc(monkeypatch):
 
 
 def test_anon_key_not_accepted_and_prod_fails_without_supabase(monkeypatch):
-    # Ensure ANON key is not selected by key helper
     monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("SUPABASE_ANON_KEY", "anon_jwt_should_not_be_used")
-    assert main._resolve_supabase_key() == ""
+    assert config.resolve_supabase_key() == ""
 
     monkeypatch.setenv("SUPABASE_KEY", "sb_publishable_123")
-    assert main._resolve_supabase_key() == ""
+    assert config.resolve_supabase_key() == ""
 
-    monkeypatch.setattr(main, "SPACE_HOST", "stixy-test.hf.space")
-    monkeypatch.setattr(main, "SUPABASE_ENABLED", False)
-    monkeypatch.setattr(main, "ALLOW_SQLITE_FALLBACK", False)
+    monkeypatch.setattr(config.settings, "space_host", "stixy-test.hf.space")
+    monkeypatch.setattr(config.settings, "supabase_url", "")
+    monkeypatch.setattr(config.settings, "supabase_key", "")
+    monkeypatch.setattr(config.settings, "allow_sqlite_fallback", False)
     with pytest.raises(RuntimeError):
-        main.validate_storage_config()
+        billing.validate_storage_config()

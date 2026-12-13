@@ -13,6 +13,7 @@ os.environ.setdefault("BOT_TOKEN", "123456:TEST_TOKEN_SECRET")
 os.environ.setdefault("PROXY_SECRET", "super_proxy_secret_value")
 
 import main  # noqa: E402
+from app import billing, bot_handlers, catalog_sync, config, models, security, telegram_client  # noqa: E402
 
 
 def make_init_data(user_id: int = 42, token: str = "123456:TEST_TOKEN_SECRET") -> str:
@@ -47,11 +48,11 @@ async def test_polling_dispatches_pre_checkout_without_blocking_on_slow_ingest(m
             answered_at = time.monotonic()
         return True
 
-    monkeypatch.setattr(main, "CHANNEL_ID", "-100123")
-    monkeypatch.setattr(main, "resolved_channel_id", "-100123")
-    monkeypatch.setattr(main, "ingest_message", slow_ingest)
-    monkeypatch.setattr(main, "db_check_pre_checkout", fast_check)
-    monkeypatch.setattr(main, "tg", fake_tg)
+    monkeypatch.setattr(config.settings, "channel_id", "-100123")
+    monkeypatch.setattr(catalog_sync, "resolved_channel_id", "-100123")
+    monkeypatch.setattr(catalog_sync, "ingest_message", slow_ingest)
+    monkeypatch.setattr(billing, "db_check_pre_checkout", fast_check)
+    monkeypatch.setattr(telegram_client, "tg", fake_tg)
 
     updates = [
         {
@@ -73,7 +74,7 @@ async def test_polling_dispatches_pre_checkout_without_blocking_on_slow_ingest(m
     t0 = time.monotonic()
     tasks = set()
     sem = asyncio.Semaphore(4)
-    offset = main.dispatch_updates_batch(updates, sem, tasks)
+    offset = bot_handlers.dispatch_updates_batch(updates, sem, tasks)
     assert offset == 3
     await asyncio.sleep(0.05)
     assert answered_at is not None, "pre_checkout_query was blocked by slow channel_post"
@@ -94,7 +95,7 @@ async def test_polling_handles_409_with_exponential_backoff(monkeypatch):
         if method == "getUpdates":
             attempts += 1
             if attempts <= 3:
-                raise main.TelegramAPIError("Conflict: terminated by other getUpdates request", error_code=409)
+                raise models.TelegramAPIError("Conflict: terminated by other getUpdates request", error_code=409)
             raise asyncio.CancelledError()
         return True
 
@@ -107,12 +108,12 @@ async def test_polling_handles_409_with_exponential_backoff(monkeypatch):
     async def fake_restore():
         return []
 
-    monkeypatch.setattr(main, "tg", fake_tg)
-    monkeypatch.setattr(main, "resolve_channel", fake_resolve)
-    monkeypatch.setattr(main, "restore_catalog_from_supabase", fake_restore)
-    monkeypatch.setattr(main.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(telegram_client, "tg", fake_tg)
+    monkeypatch.setattr(catalog_sync, "resolve_channel", fake_resolve)
+    monkeypatch.setattr(catalog_sync, "restore_catalog_from_supabase", fake_restore)
+    monkeypatch.setattr(bot_handlers.asyncio, "sleep", fake_sleep)
 
-    await main.polling_loop()
+    await bot_handlers.polling_loop()
     assert sleep_calls == [2.0, 4.0, 8.0]
 
 
@@ -144,11 +145,11 @@ async def test_sticker_set_offloads_lottie_build_to_thread(tmp_path, monkeypatch
     async def fake_tg(method, **kwargs):
         return True
 
-    monkeypatch.setattr(main, "billing_repo", FakeRepo())
-    monkeypatch.setattr(main, "ensure_template_cached", fake_ensure)
-    monkeypatch.setattr(main, "get_bot_username", fake_bot_username)
-    monkeypatch.setattr(main, "tg", fake_tg)
-    monkeypatch.setattr(main.asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(billing, "billing_repo", FakeRepo())
+    monkeypatch.setattr(catalog_sync, "ensure_template_cached", fake_ensure)
+    monkeypatch.setattr(telegram_client, "get_bot_username", fake_bot_username)
+    monkeypatch.setattr(telegram_client, "tg", fake_tg)
+    monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
 
     async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
         r = await client.post(
@@ -162,19 +163,18 @@ async def test_sticker_set_offloads_lottie_build_to_thread(tmp_path, monkeypatch
 
 
 def test_rate_buckets_cleanup_and_disk_cache_prune(tmp_path, monkeypatch):
-    main.rate_buckets.clear()
-    main.rate_buckets["old:1"].append(time.monotonic() - 120.0)
-    main.check_rate_limit("cur:2", limit=10, window_sec=60)
-    main.prune_rate_buckets(window_sec=60)
-    assert "old:1" not in main.rate_buckets
-    assert "cur:2" in main.rate_buckets
+    security.rate_buckets.clear()
+    security.rate_buckets["old:1"].append(time.monotonic() - 120.0)
+    security.check_rate_limit("cur:2", limit=10, window_sec=60)
+    security.prune_rate_buckets(window_sec=60)
+    assert "old:1" not in security.rate_buckets
+    assert "cur:2" in security.rate_buckets
 
     items_dir = tmp_path / "items"
     previews_dir = tmp_path / "previews_v2"
     items_dir.mkdir()
     previews_dir.mkdir()
-    monkeypatch.setattr(main, "ITEMS_DIR", items_dir)
-    monkeypatch.setattr(main, "PREVIEWS_DIR", previews_dir)
+    monkeypatch.setattr(config.settings, "cache_dir", tmp_path)
 
     for i, mtime in enumerate([100, 200, 300]):
         p1 = items_dir / f"id_{i}.json"
@@ -184,7 +184,7 @@ def test_rate_buckets_cleanup_and_disk_cache_prune(tmp_path, monkeypatch):
         os.utime(p1, (mtime, mtime))
         os.utime(p2, (mtime, mtime))
 
-    main.prune_disk_cache(max_bytes=320)
+    catalog_sync.prune_disk_cache(max_bytes=320)
     assert not (items_dir / "id_0.json").exists()
     assert (items_dir / "id_1.json").exists()
     assert (items_dir / "id_2.json").exists()
@@ -192,10 +192,10 @@ def test_rate_buckets_cleanup_and_disk_cache_prune(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_api_catalog_does_not_block_on_sync(tmp_path, monkeypatch):
-    monkeypatch.setattr(main, "CACHE_DIR", tmp_path)
-    monkeypatch.setattr(main, "INDEX_FILE", tmp_path / "index.json")
-    monkeypatch.setattr(main, "SUPABASE_ENABLED", False)
-    monkeypatch.setattr(main, "CHANNEL_ID", "-100123")
+    monkeypatch.setattr(config.settings, "cache_dir", tmp_path)
+    monkeypatch.setattr(config.settings, "supabase_url", "")
+    monkeypatch.setattr(config.settings, "supabase_key", "")
+    monkeypatch.setattr(config.settings, "channel_id", "-100123")
 
     sync_release = asyncio.Event()
 
@@ -204,7 +204,7 @@ async def test_api_catalog_does_not_block_on_sync(tmp_path, monkeypatch):
         return 0
 
     task = asyncio.create_task(slow_sync())
-    monkeypatch.setattr(main, "sync_task", task)
+    monkeypatch.setattr(catalog_sync, "sync_task", task)
 
     t0 = time.monotonic()
     async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:

@@ -11,6 +11,7 @@ COPY --chown=appuser:appuser requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=appuser:appuser main.py index.html ./
+COPY --chown=appuser:appuser app ./app
 COPY --chown=appuser:appuser styles ./styles
 COPY --chown=appuser:appuser js ./js
 

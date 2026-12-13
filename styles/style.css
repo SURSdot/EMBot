@@ -371,15 +371,6 @@ input:focus-visible {
     color: var(--ink-black);
 }
 
-.size-warning {
-    font-size: 10px;
-    font-weight: 500;
-    color: var(--ink-black);
-    background: var(--ink-white);
-    padding: 3px 8px;
-    border-radius: 100px;
-}
-
 .chat-stage {
     display: flex;
     justify-content: flex-end;

@@ -1,0 +1,1 @@
+"""Stixy application package."""
