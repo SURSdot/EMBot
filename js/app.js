@@ -10,17 +10,21 @@ const FONT_URLS = [
     { name: 'Jost', url: 'https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/jost/Jost%5Bwght%5D.ttf' },
 ];
 
+const PAGE_SIZE = 12;
+const MAX_CONCURRENT_TILES = 3;
+
 const tg = window.Telegram?.WebApp || null;
 
 const S = {
     catalog: [],
     dataCache: new Map(),
     tileAnims: new Map(),
-    tileObserver: null,
+    renderSeq: 0,
     syncPollTimer: null,
     syncPollTries: 0,
     activeCategory: 'all',
     pendingCategory: 'all',
+    page: 1,
     activeItem: null,
     packType: 'emoji',
     playing: true,
@@ -186,6 +190,7 @@ function closeFilterSheet() {
 
 function applyCategoryFilter() {
     S.activeCategory = S.pendingCategory;
+    S.page = 1;
     updateFilterButtonIcon();
     closeFilterSheet();
     haptic('light');
@@ -265,7 +270,7 @@ function renderBillingUI() {
     }
 }
 
-/* ---------------- КАТАЛОГ ИЗ КАНАЛА ---------------- */
+/* ---------------- КАТАЛОГ ИЗ КАНАЛА (ПОСТРАНИЧНО ПО 12) ---------------- */
 async function loadCatalog() {
     clearTimeout(S.syncPollTimer);
     if (!tg?.initData) {
@@ -308,29 +313,56 @@ async function fetchTemplateData(item) {
 }
 
 function destroyTileAnims() {
-    if (S.tileObserver) {
-        S.tileObserver.disconnect();
-        S.tileObserver = null;
-    }
+    S.renderSeq += 1;
     for (const anim of S.tileAnims.values()) {
         try { anim.destroy(); } catch { /* ignore */ }
     }
     S.tileAnims.clear();
 }
 
-async function renderCatalog(items, syncing = false) {
-    destroyTileAnims();
-    const grid = $('#catalogGrid');
-    grid.replaceChildren();
-
-    const filtered = S.activeCategory === 'all'
+function getFilteredCatalog(items) {
+    return S.activeCategory === 'all'
         ? items
         : items.filter((it) => (it.category || '') === S.activeCategory);
+}
 
-    $('#catalogEmpty').hidden = filtered.length > 0;
-    grid.hidden = filtered.length === 0;
+function goToPage(nextPage) {
+    const filtered = getFilteredCatalog(S.catalog);
+    const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    if (clamped === S.page) return;
+    S.page = clamped;
+    haptic('light');
+    renderCatalog(S.catalog, false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+}
 
-    if (!filtered.length) {
+async function renderCatalog(items, syncing = false) {
+    destroyTileAnims();
+    const seq = S.renderSeq;
+
+    const grid = $('#catalogGrid');
+    const switcher = $('#catalogSwitcher');
+    grid.replaceChildren();
+
+    const filtered = getFilteredCatalog(items);
+    const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+    S.page = Math.max(1, Math.min(totalPages, S.page));
+
+    const start = (S.page - 1) * PAGE_SIZE;
+    const pageItems = filtered.slice(start, start + PAGE_SIZE);
+
+    $('#catalogEmpty').hidden = pageItems.length > 0;
+    grid.hidden = pageItems.length === 0;
+    switcher.hidden = totalPages <= 1;
+
+    if (totalPages > 1) {
+        $('#pageNumber').textContent = String(S.page);
+        $('#prevPageBtn').disabled = S.page <= 1;
+        $('#nextPageBtn').disabled = S.page >= totalPages;
+    }
+
+    if (!pageItems.length) {
         if (tg?.initData) {
             if (syncing) {
                 $('#catalogEmptyText').textContent = 'Загружаем стикеры из канала…';
@@ -343,45 +375,12 @@ async function renderCatalog(items, syncing = false) {
         return;
     }
 
-    await loadScript(LOTTIE_URL);
-
-    S.tileObserver = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-            const tile = entry.target;
-            const id = tile.dataset.id;
-            const item = filtered.find((x) => x.id === id);
-            if (!item) continue;
-
-            if (entry.isIntersecting) {
-                if (!S.tileAnims.has(id) && !tile.dataset.loading) {
-                    tile.dataset.loading = '1';
-                    const art = tile.querySelector('.tile-preview');
-                    fetchTemplateData(item).then((lottieJson) => {
-                        if (!tile.isConnected) return;
-                        const anim = window.lottie.loadAnimation({
-                            container: art,
-                            renderer: 'canvas',
-                            loop: true,
-                            autoplay: true,
-                            rendererSettings: { dpr: Math.min(window.devicePixelRatio || 1, 1.75) },
-                            animationData: JSON.parse(JSON.stringify(lottieJson)),
-                        });
-                        S.tileAnims.set(id, anim);
-                    }).catch(() => { /* skip broken tile */ });
-                } else {
-                    S.tileAnims.get(id)?.play();
-                }
-            } else {
-                S.tileAnims.get(id)?.pause();
-            }
-        }
-    }, { rootMargin: '160px' });
-
-    for (const item of filtered) {
+    const jobs = [];
+    for (const item of pageItems) {
         const cleanName = (item.name || 'Стикер').replace(/\.(json|tgs|lottie)$/i, '');
         const tile = document.createElement('button');
         tile.type = 'button';
-        tile.className = 'catalog-tile';
+        tile.className = 'catalog-tile loading';
         tile.dataset.id = item.id;
         tile.setAttribute('aria-label', cleanName);
 
@@ -391,8 +390,39 @@ async function renderCatalog(items, syncing = false) {
         tile.append(art);
         tile.addEventListener('click', () => openCatalogItem(item));
         grid.append(tile);
-        S.tileObserver.observe(tile);
+        jobs.push({ item, tile, art });
     }
+
+    await loadScript(LOTTIE_URL);
+    if (seq !== S.renderSeq) return;
+
+    // Ограниченная очередь (3 потока) для плавной загрузки даже на слабом интернете
+    let cursor = 0;
+    const runWorker = async () => {
+        while (cursor < jobs.length) {
+            if (seq !== S.renderSeq) return;
+            const { item, tile, art } = jobs[cursor++];
+            try {
+                const lottieJson = await fetchTemplateData(item);
+                if (seq !== S.renderSeq || !tile.isConnected) return;
+                tile.classList.remove('loading');
+                const anim = window.lottie.loadAnimation({
+                    container: art,
+                    renderer: 'canvas',
+                    loop: true,
+                    autoplay: true,
+                    rendererSettings: { dpr: Math.min(window.devicePixelRatio || 1, 1.5) },
+                    animationData: JSON.parse(JSON.stringify(lottieJson)),
+                });
+                S.tileAnims.set(item.id, anim);
+            } catch {
+                tile.classList.remove('loading');
+            }
+        }
+    };
+
+    const workers = Array.from({ length: Math.min(MAX_CONCURRENT_TILES, jobs.length) }, runWorker);
+    await Promise.all(workers);
 }
 
 async function openCatalogItem(item) {
@@ -1171,7 +1201,7 @@ async function applyAndRender() {
         renderer: 'canvas',
         loop: true,
         autoplay: S.playing,
-        rendererSettings: { dpr: Math.min(window.devicePixelRatio || 1, 1.75) },
+        rendererSettings: { dpr: Math.min(window.devicePixelRatio || 1, 1.5) },
         animationData: previewEdited,
     });
 }
@@ -1286,6 +1316,9 @@ function init() {
         tg.setBackgroundColor?.('#090909');
         tg.BackButton?.onClick(() => showCatalogView());
     }
+
+    $('#prevPageBtn').addEventListener('click', () => goToPage(S.page - 1));
+    $('#nextPageBtn').addEventListener('click', () => goToPage(S.page + 1));
 
     $('#filterBtn').addEventListener('click', openFilterSheet);
     $('#filterSheetCloseBtn').addEventListener('click', closeFilterSheet);

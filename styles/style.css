@@ -165,6 +165,19 @@ input:focus-visible {
     transition: transform 0.12s ease, background-color 0.14s ease;
 }
 
+@keyframes tilePulse {
+    0%, 100% {
+        background-color: var(--bg-surface);
+    }
+    50% {
+        background-color: #212121;
+    }
+}
+
+.catalog-tile.loading {
+    animation: tilePulse 1.2s ease-in-out infinite;
+}
+
 .catalog-tile:active {
     transform: scale(0.96);
     background: #222222;
@@ -187,6 +200,56 @@ input:focus-visible {
     user-select: none;
     -webkit-user-select: none;
     -webkit-touch-callout: none;
+}
+
+/* Переключатель страниц */
+.catalog-switcher {
+    padding: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
+}
+
+.page-arrow-btn {
+    border: none;
+    width: 36px;
+    height: 36px;
+    background: transparent;
+    border-radius: 100px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+    transition: opacity 0.14s ease, transform 0.12s ease;
+}
+
+.page-arrow-btn svg {
+    width: 10px;
+    height: 18px;
+    display: block;
+}
+
+.page-arrow-next svg {
+    transform: rotate(180deg);
+}
+
+.page-arrow-btn:active:not(:disabled) {
+    transform: scale(0.9);
+}
+
+.page-arrow-btn:disabled {
+    opacity: 0.25;
+    cursor: default;
+}
+
+.page-number {
+    min-width: 24px;
+    text-align: center;
+    font-size: 16px;
+    font-weight: 500;
+    color: var(--ink-white);
 }
 
 .catalog-empty {
@@ -857,5 +920,6 @@ input:focus-visible {
 @media (prefers-reduced-motion: reduce) {
     * {
         transition: none !important;
+        animation: none !important;
     }
 }

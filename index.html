@@ -31,6 +31,21 @@
             </div>
 
             <div id="catalogGrid" class="catalog-grid"></div>
+
+            <div id="catalogSwitcher" class="catalog-switcher" hidden>
+                <button type="button" id="prevPageBtn" class="page-arrow-btn" aria-label="Предыдущая страница">
+                    <svg viewBox="0 0 11 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                        <path d="M9.5 1.5L1.5 10L9.5 18.5" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                </button>
+                <span id="pageNumber" class="page-number">1</span>
+                <button type="button" id="nextPageBtn" class="page-arrow-btn page-arrow-next" aria-label="Следующая страница">
+                    <svg viewBox="0 0 11 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                        <path d="M9.5 1.5L1.5 10L9.5 18.5" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                </button>
+            </div>
+
             <div id="catalogEmpty" class="catalog-empty" hidden>
                 <p id="catalogEmptyText">Загружаем стикеры из канала…</p>
             </div>
