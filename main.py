@@ -182,7 +182,7 @@ async def get_bot_username() -> str:
     return bot_username_cache
 
 
-/* ---------------- БАЗА ДАННЫХ ПЛАТЕЖЕЙ (SQLITE) ---------------- */
+# ---------------- БАЗА ДАННЫХ ПЛАТЕЖЕЙ (SQLITE) ----------------
 def db_conn() -> sqlite3.Connection:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_FILE, timeout=15.0)
@@ -357,7 +357,7 @@ async def create_stars_invoice_link(user_id: int, pack_title: str) -> str:
     return str(url)
 
 
-/* ---------------- ЗАЩИТА ПРЕВЬЮ И СЕРВЕРНАЯ СБОРКА LOTTIE ---------------- */
+# ---------------- ЗАЩИТА ПРЕВЬЮ И СЕРВЕРНАЯ СБОРКА LOTTIE ----------------
 def _clamp01(v: float) -> float:
     return max(0.0, min(1.0, float(v)))
 
@@ -1114,7 +1114,7 @@ def build_edited_lottie_server(raw_data: dict, req: StickerSetRequest) -> dict:
     return data
 
 
-/* ---------------- КАНАЛ И КЭШ ШАБЛОНОВ ---------------- */
+# ---------------- КАНАЛ И КЭШ ШАБЛОНОВ ----------------
 async def resolve_channel() -> dict | None:
     global resolved_channel_id, resolved_channel_username
     if not CHANNEL_ID:
@@ -1495,7 +1495,7 @@ def start_background_sync(force: bool = False) -> asyncio.Task | None:
     return sync_task
 
 
-/* ---------------- ТЕЛЕГРАМ-ОБНОВЛЕНИЯ И ПЛАТЕЖИ ---------------- */
+# ---------------- ТЕЛЕГРАМ-ОБНОВЛЕНИЯ И ПЛАТЕЖИ ----------------
 async def handle_update(upd: dict) -> None:
     pre = upd.get("pre_checkout_query")
     if pre:
